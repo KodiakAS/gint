@@ -393,16 +393,22 @@ struct limbs_equal<0>
     }
 };
 
-GINT_FORCE_INLINE bool limbs_equal_runtime_1024(const uint64_t * lhs, const uint64_t * rhs) noexcept
+template <size_t Begin, size_t End>
+GINT_FORCE_INLINE uint64_t xor_or_range(const uint64_t * lhs, const uint64_t * rhs) noexcept
 {
-    if (lhs[15] != rhs[15])
-        return false;
-
     uint64_t difference = 0;
-    for (size_t i = 0; i < 15; ++i)
+    for (size_t i = Begin; i < End; ++i)
         difference |= lhs[i] ^ rhs[i];
-    return difference == 0;
+    return difference;
 }
+
+template <size_t L>
+GINT_FORCE_INLINE bool limbs_equal_runtime(const uint64_t * lhs, const uint64_t * rhs) noexcept
+{
+    return L > 4 ? lhs[L - 1] == rhs[L - 1] && lhs[0] == rhs[0] && xor_or_range<1, L - 1>(lhs, rhs) == 0
+                 : xor_or_range<0, L>(lhs, rhs) == 0;
+}
+
 // Compute the high 128 bits of a 128x128->256 multiplication using
 // 64x64 partial products. Inlines well on GCC/Clang and maps to umulh
 // on AArch64 and efficient MUL+SHRD sequences on x86_64.
@@ -2986,16 +2992,17 @@ public:
         return integer(lhs) % rhs;
     } // LCOV_EXCL_LINE
 
-    friend constexpr bool operator==(const integer & lhs, const integer & rhs) noexcept
+    friend GINT_FORCE_INLINE constexpr bool operator==(const integer & lhs, const integer & rhs) noexcept
     {
-#if GINT_HAS_IS_CONSTANT_EVALUATED && __cplusplus >= 201402L && !GINT_GCC_TUNED_PATHS
-        if (!__builtin_is_constant_evaluated() && limbs == 16)
-            return detail::limbs_equal_runtime_1024(lhs.data_, rhs.data_);
+        return limbs == 1 ? lhs.data_[0] == rhs.data_[0]
+            : limbs == 2  ? ((lhs.data_[0] ^ rhs.data_[0]) | (lhs.data_[1] ^ rhs.data_[1])) == 0
+#if GINT_HAS_IS_CONSTANT_EVALUATED
+            : !__builtin_is_constant_evaluated() ? detail::limbs_equal_runtime<limbs>(lhs.data_, rhs.data_)
 #endif
-        return detail::limbs_equal<limbs - 1>::eval(lhs, rhs);
+                                                 : detail::limbs_equal<limbs - 1>::eval(lhs, rhs);
     }
 
-    friend constexpr bool operator!=(const integer & lhs, const integer & rhs) noexcept { return !(lhs == rhs); }
+    friend GINT_FORCE_INLINE constexpr bool operator!=(const integer & lhs, const integer & rhs) noexcept { return !(lhs == rhs); }
 
     template <typename T, typename std::enable_if<detail::is_integral<T>::value, int>::type = 0>
     friend constexpr bool operator==(const integer & lhs, T rhs) noexcept

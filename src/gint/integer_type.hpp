@@ -1536,16 +1536,17 @@ public:
         return integer(lhs) % rhs;
     } // LCOV_EXCL_LINE
 
-    friend constexpr bool operator==(const integer & lhs, const integer & rhs) noexcept
+    friend GINT_FORCE_INLINE constexpr bool operator==(const integer & lhs, const integer & rhs) noexcept
     {
-#if GINT_HAS_IS_CONSTANT_EVALUATED && __cplusplus >= 201402L && !GINT_GCC_TUNED_PATHS
-        if (!__builtin_is_constant_evaluated() && limbs == 16)
-            return detail::limbs_equal_runtime_1024(lhs.data_, rhs.data_);
+        return limbs == 1 ? lhs.data_[0] == rhs.data_[0]
+            : limbs == 2  ? ((lhs.data_[0] ^ rhs.data_[0]) | (lhs.data_[1] ^ rhs.data_[1])) == 0
+#if GINT_HAS_IS_CONSTANT_EVALUATED
+            : !__builtin_is_constant_evaluated() ? detail::limbs_equal_runtime<limbs>(lhs.data_, rhs.data_)
 #endif
-        return detail::limbs_equal<limbs - 1>::eval(lhs, rhs);
+                                                 : detail::limbs_equal<limbs - 1>::eval(lhs, rhs);
     }
 
-    friend constexpr bool operator!=(const integer & lhs, const integer & rhs) noexcept { return !(lhs == rhs); }
+    friend GINT_FORCE_INLINE constexpr bool operator!=(const integer & lhs, const integer & rhs) noexcept { return !(lhs == rhs); }
 
     template <typename T, typename std::enable_if<detail::is_integral<T>::value, int>::type = 0>
     friend constexpr bool operator==(const integer & lhs, T rhs) noexcept

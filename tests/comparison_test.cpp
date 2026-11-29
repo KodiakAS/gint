@@ -21,6 +21,41 @@ static_assert(gint::integer<64, signed>(0) < 0x8000000000000005ULL, "promoted mi
 
 namespace
 {
+template <size_t Bits, typename Signed>
+void check_same_type_equality()
+{
+    using Int = gint::integer<Bits, Signed>;
+    static_assert(Int(42) == Int(42) && Int(42) != Int(41), "temporary equality in C++11");
+    constexpr Int zero(0);
+    constexpr Int negative(-1);
+    static_assert(zero == Int(0) && zero != negative && negative == Int(-1), "signed and unsigned bit patterns in C++11");
+
+    SCOPED_TRACE(::testing::Message() << "bits=" << Bits << ", signed=" << std::is_signed<Signed>::value);
+    const Int value(-2);
+    const Int copy(value);
+    EXPECT_TRUE(value == value);
+    EXPECT_FALSE(value != value);
+    EXPECT_TRUE(value == copy);
+    EXPECT_FALSE(value != copy);
+    for (size_t bit = 0; bit < Bits; bit += 64)
+    {
+        SCOPED_TRACE(bit);
+        const Int different = value ^ (Int(1) << bit);
+        EXPECT_FALSE(value == different);
+        EXPECT_TRUE(value != different);
+    }
+    const Int ends = value ^ (Int(1) | (Int(1) << (Bits - 1)));
+    EXPECT_FALSE(value == ends);
+    EXPECT_TRUE(value != ends);
+}
+
+template <size_t Bits>
+void check_same_width_equality()
+{
+    check_same_type_equality<Bits, unsigned>();
+    check_same_type_equality<Bits, signed>();
+}
+
 template <size_t Bits>
 void check_unsigned_max()
 {
@@ -41,6 +76,15 @@ void check_signed_min()
     EXPECT_EQ(negated, min);
     EXPECT_TRUE(max > min);
 }
+}
+
+TEST(WideIntegerComparison, SameTypeEqualityAllWidths)
+{
+    check_same_width_equality<64>();
+    check_same_width_equality<128>();
+    check_same_width_equality<256>();
+    check_same_width_equality<512>();
+    check_same_width_equality<1024>();
 }
 
 TEST(WideIntegerBoundary, Unsigned256)

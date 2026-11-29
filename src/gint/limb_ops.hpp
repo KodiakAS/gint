@@ -157,16 +157,22 @@ struct limbs_equal<0>
     }
 };
 
-GINT_FORCE_INLINE bool limbs_equal_runtime_1024(const uint64_t * lhs, const uint64_t * rhs) noexcept
+template <size_t Begin, size_t End>
+GINT_FORCE_INLINE uint64_t xor_or_range(const uint64_t * lhs, const uint64_t * rhs) noexcept
 {
-    if (lhs[15] != rhs[15])
-        return false;
-
     uint64_t difference = 0;
-    for (size_t i = 0; i < 15; ++i)
+    for (size_t i = Begin; i < End; ++i)
         difference |= lhs[i] ^ rhs[i];
-    return difference == 0;
+    return difference;
 }
+
+template <size_t L>
+GINT_FORCE_INLINE bool limbs_equal_runtime(const uint64_t * lhs, const uint64_t * rhs) noexcept
+{
+    return L > 4 ? lhs[L - 1] == rhs[L - 1] && lhs[0] == rhs[0] && xor_or_range<1, L - 1>(lhs, rhs) == 0
+                 : xor_or_range<0, L>(lhs, rhs) == 0;
+}
+
 // Compute the high 128 bits of a 128x128->256 multiplication using
 // 64x64 partial products. Inlines well on GCC/Clang and maps to umulh
 // on AArch64 and efficient MUL+SHRD sequences on x86_64.

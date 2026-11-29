@@ -39,6 +39,11 @@ Comparison 的 bit-pattern 场景统一使用 unsigned 固定位宽类型，使�
 `scalar_case` 的 0、1、2 分别对应 0、1、`UINT64_MAX`。标量零只测零传播。
 `AddAssign/U64` 和 `SubAssign/U64` 分别对同一个累积值不断执行复合赋值，测量依赖链。
 
+`--gint_full` 的 `Equal/MidDifferent` 翻转中间 limb 的低位，
+`Equal/RandomDifferent` 使用独立的稠密随机值。两种 `Equal/Mixed50*` 各预生成
+并打乱 32,768 对固定种子输入，恰有一半相同。`Mixed50Random` 的其余一半
+使用独立随机值，`Mixed50Sparse` 在均匀选中的位置翻转一位。
+
 这些用例通常使用热、小数据集，主要反映 in-cache 独立操作吞吐，不等同于冷
 数据、依赖链延迟或端到端业务性能。单机、仿真或虚拟化结果应注明 CPU、虚拟化
 方式和适用范围，不得直接外推到其他微架构；跨架构选型与特化准入原则见
@@ -145,8 +150,9 @@ bash scripts/check-codegen-contract.sh c++ runs/local/codegen-contract
 [`tests/perf/codegen_contract.cpp`](../tests/perf/codegen_contract.cpp)。本文不复制
 指令预算，避免门禁参数与说明漂移。
 
-256/512/1024 位的三种标量加减入口各有赋值与按值返回探针，两类探针均限制
-调用和回边。审查汇编时另检查标量结果是否通过栈做整对象中转。
+同型 `==` 和 `!=` 覆盖 64/128/256/512/1024 位。256/512/1024 位的三种
+标量加减入口各有赋值与按值返回探针，两类探针均限制调用和回边。审查汇编时另
+检查相等比较的条件分支，以及标量结果是否通过栈做整对象中转。
 
 contract 失败后应先检查生成汇编，并在同编译器上运行受影响用例的前后采样。
 只有确认新代码形态合理且没有不可接受退化后，才能调整预算。
