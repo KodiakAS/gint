@@ -160,6 +160,42 @@ size_t verify_scalar_chains()
 }
 
 template <size_t Bits>
+size_t verify_equality()
+{
+    using namespace gint_differential;
+    using UInt = gint::integer<Bits, unsigned>;
+    constexpr size_t limbs = Bits / 64;
+    using Reference = reference_uint<limbs>;
+    constexpr uint64_t seed = 0xa66b0;
+    deterministic_rng rng(seed);
+    size_t checks = 0;
+    for (size_t length = 0; length <= limbs; ++length)
+    {
+        Reference initial;
+        for (auto & word : initial.limbs)
+            word = rng.next();
+        Reference different = initial;
+        different.limbs[length % limbs] ^= uint64_t(1) << (rng.next() % 64);
+        const UInt value = gint_from_reference<UInt>(initial);
+        const UInt other = gint_from_reference<UInt>(different);
+
+        const bool expected_equal = wide_reference_compare(initial, different) == 0;
+        try
+        {
+            require(value == UInt(value) && !(value != UInt(value)), "equal bit patterns differ");
+            require((value == other) == expected_equal && (value != other) == !expected_equal, "single-limb comparison differs");
+        }
+        catch (const std::exception &)
+        {
+            std::cerr << "equality failure: bits=" << Bits << ", seed=" << seed << ", limb=" << length % limbs << '\n';
+            throw;
+        }
+        ++checks;
+    }
+    return checks;
+}
+
+template <size_t Bits>
 size_t verify_unsigned_division_normalization()
 {
     using namespace gint_differential;
@@ -651,6 +687,8 @@ int main(int argc, char ** argv)
         verify_division_oracle_against_native();
         const size_t scalar_cases = verify_scalar_chains<64>() + verify_scalar_chains<128>() + verify_scalar_chains<256>()
             + verify_scalar_chains<512>() + verify_scalar_chains<1024>();
+        const size_t equality_cases
+            = verify_equality<64>() + verify_equality<128>() + verify_equality<256>() + verify_equality<512>() + verify_equality<1024>();
         size_t division_cases = verify_unsigned_division_normalization<128>();
         division_cases += verify_unsigned_division_normalization<256>();
         division_cases += verify_unsigned_division_normalization<512>();
@@ -710,7 +748,8 @@ int main(int argc, char ** argv)
         }
 
         std::cout << "differential checks passed: " << total << " deterministic cases, " << division_cases
-                  << " division normalization cases, " << scalar_cases << " scalar add/sub cases\n";
+                  << " division normalization cases, " << scalar_cases << " scalar add/sub cases, " << equality_cases
+                  << " equality cases\n";
         return 0;
     }
     catch (const std::exception & error)

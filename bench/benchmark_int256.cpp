@@ -6,6 +6,7 @@
 #    include <boost/multiprecision/cpp_int.hpp>
 #endif
 
+#include <algorithm>
 #include <array>
 #include <cmath>
 #include <cstdlib>
@@ -825,6 +826,76 @@ static void Equal_LowDifferent(benchmark::State & state)
     Equal_DifferentBit<Int, 0>(state);
 }
 
+template <typename Int>
+static void Equal_MidDifferent(benchmark::State & state)
+{
+    Equal_DifferentBit<Int, (kBenchLimbs / 2) * 64>(state);
+}
+
+enum class EqualityDistribution
+{
+    RandomDifferent,
+    Mixed50Random,
+    Mixed50Sparse
+};
+
+template <typename Int, EqualityDistribution Distribution>
+static void Equal_Distribution(benchmark::State & state)
+{
+    constexpr bool mixed = Distribution != EqualityDistribution::RandomDifferent;
+    constexpr size_t samples = mixed ? 32768 : kDataN;
+    static const auto data = []
+    {
+        std::vector<std::pair<Int, Int>> pairs;
+        pairs.reserve(samples);
+        std::mt19937_64 rng(kSeedBase ^ 0x45514D49584544ull);
+        for (size_t i = 0; i < samples; ++i)
+        {
+            const Int lhs = random_wide<Int>(rng);
+            Int rhs = lhs;
+            if (!mixed || i >= samples / 2)
+            {
+                if constexpr (Distribution == EqualityDistribution::Mixed50Sparse)
+                    rhs ^= Int(1) << static_cast<int>(rng() % kBenchBits);
+                else
+                {
+                    rhs = random_wide<Int>(rng);
+                    if (lhs == rhs)
+                        rhs ^= Int(1);
+                }
+            }
+            pairs.emplace_back(lhs, rhs);
+        }
+        if constexpr (mixed)
+            std::shuffle(pairs.begin(), pairs.end(), rng);
+        return pairs;
+    }();
+    size_t i = 0;
+    for (auto _ : state)
+    {
+        const auto & pair = data[i++ & (samples - 1)];
+        benchmark::DoNotOptimize(pair.first == pair.second);
+    }
+}
+
+template <typename Int>
+static void Equal_RandomDifferent(benchmark::State & state)
+{
+    Equal_Distribution<Int, EqualityDistribution::RandomDifferent>(state);
+}
+
+template <typename Int>
+static void Equal_Mixed50Random(benchmark::State & state)
+{
+    Equal_Distribution<Int, EqualityDistribution::Mixed50Random>(state);
+}
+
+template <typename Int>
+static void Equal_Mixed50Sparse(benchmark::State & state)
+{
+    Equal_Distribution<Int, EqualityDistribution::Mixed50Sparse>(state);
+}
+
 // -------- Shift --------
 template <typename Int>
 static void Shift_LeftVariable(benchmark::State & state)
@@ -1624,6 +1695,10 @@ int main(int argc, char ** argv)
         REG_CASE("Sub/WideMinusU64", Sub_WideMinusU64);
         REG_CASE("Mul/WideTimesU32", Mul_WideTimesU32);
         REG_CASE("Equal/LowDifferent", Equal_LowDifferent);
+        REG_CASE("Equal/MidDifferent", Equal_MidDifferent);
+        REG_CASE("Equal/RandomDifferent", Equal_RandomDifferent);
+        REG_CASE("Equal/Mixed50Random", Equal_Mixed50Random);
+        REG_CASE("Equal/Mixed50Sparse", Equal_Mixed50Sparse);
         RegisterScalarChains<WInt>("/gint");
 #ifdef GINT_ENABLE_CH_COMPARE
         RegisterScalarChains<CInt>("/ClickHouse");

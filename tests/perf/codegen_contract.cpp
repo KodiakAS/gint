@@ -10,6 +10,8 @@
 #    error "The code-generation contract supports GCC and Clang only"
 #endif
 
+using UInt64 = gint::integer<64, unsigned>;
+using gint::UInt128;
 using gint::UInt256;
 using UInt512 = gint::integer<512, unsigned>;
 using UInt1024 = gint::integer<1024, unsigned>;
@@ -125,6 +127,51 @@ GINT_PERF_NOINLINE UInt1024 gint_perf_sub_u64_1024_value(const UInt1024 * lhs, s
 #if defined(__clang__)
 #    pragma clang diagnostic pop
 #endif
+
+GINT_PERF_NOINLINE bool gint_perf_equal64(const UInt64 * lhs, const UInt64 * rhs)
+{
+    return *lhs == *rhs;
+}
+
+GINT_PERF_NOINLINE bool gint_perf_not_equal64(const UInt64 * lhs, const UInt64 * rhs)
+{
+    return *lhs != *rhs;
+}
+
+GINT_PERF_NOINLINE bool gint_perf_equal128(const UInt128 * lhs, const UInt128 * rhs)
+{
+    return *lhs == *rhs;
+}
+
+GINT_PERF_NOINLINE bool gint_perf_not_equal128(const UInt128 * lhs, const UInt128 * rhs)
+{
+    return *lhs != *rhs;
+}
+
+GINT_PERF_NOINLINE bool gint_perf_not_equal256(const UInt256 * lhs, const UInt256 * rhs)
+{
+    return *lhs != *rhs;
+}
+
+GINT_PERF_NOINLINE bool gint_perf_equal512(const UInt512 * lhs, const UInt512 * rhs)
+{
+    return *lhs == *rhs;
+}
+
+GINT_PERF_NOINLINE bool gint_perf_not_equal512(const UInt512 * lhs, const UInt512 * rhs)
+{
+    return *lhs != *rhs;
+}
+
+GINT_PERF_NOINLINE bool gint_perf_equal1024(const UInt1024 * lhs, const UInt1024 * rhs)
+{
+    return *lhs == *rhs;
+}
+
+GINT_PERF_NOINLINE bool gint_perf_not_equal1024(const UInt1024 * lhs, const UInt1024 * rhs)
+{
+    return *lhs != *rhs;
+}
 
 GINT_PERF_NOINLINE void gint_perf_mul256(gint::UInt256 * out, const gint::UInt256 * lhs, const gint::UInt256 * rhs)
 {
