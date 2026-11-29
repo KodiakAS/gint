@@ -886,13 +886,6 @@ GINT_CONSTEXPR14 GINT_FORCE_INLINE void scalar_add_sub_loop(uint64_t * dst, cons
 #elif GINT_DETAIL_X86_64_GCC && !GINT_DETAIL_CLANG_FRONTEND && __GNUC__ >= 5
 #    define GINT_DETAIL_SCALAR_START(op, dst) "{" #op "q %[rhs], %" #dst "|" #op " %" #dst ", %[rhs]}\n\t"
 #    define GINT_DETAIL_SCALAR_NEXT(op, dst) "{" #op "q $0, %" #dst "|" #op " %" #dst ", 0}\n\t"
-// SSE2 keeps pairs of completed limbs in registers while the chain uses one GPR.
-#    define GINT_DETAIL_SCALAR_LOAD(offset) "{movq " #offset "(%[src]), %[word]|mov %[word], QWORD PTR [%[src]+" #offset "]}\n\t"
-#    define GINT_DETAIL_SCALAR_PACK(out, hi, next) \
-        "{movq %[word], %" #out "|movq %" #out ", %[word]}\n\t" GINT_DETAIL_SCALAR_LOAD(hi) next \
-            "{movq %[word], %[tmp]|movq %[tmp], %[word]}\n\t" \
-            "{punpcklqdq %[tmp], %" #out "|punpcklqdq %" #out ", %[tmp]}\n\t"
-#    define GINT_DETAIL_SCALAR_PAIR(out, lo, hi, next) GINT_DETAIL_SCALAR_LOAD(lo) next GINT_DETAIL_SCALAR_PACK(out, hi, next)
 #endif
 
 template <size_t L, bool Subtract>
@@ -1017,67 +1010,81 @@ GINT_FORCE_INLINE void scalar_add_sub_runtime(uint64_t * dst, const uint64_t * l
         return;
     }
 #    undef GINT_DETAIL_SCALAR_ASM
-#    if defined(__SSE2__)
-#        define GINT_DETAIL_SCALAR_ASM(first, next) \
-            __asm__(GINT_DETAIL_SCALAR_LOAD(0) GINT_DETAIL_SCALAR_START(first, [word]) \
-                        GINT_DETAIL_SCALAR_PACK(0, 8, GINT_DETAIL_SCALAR_NEXT(next, [word])) \
-                            GINT_DETAIL_SCALAR_PAIR(1, 16, 24, GINT_DETAIL_SCALAR_NEXT(next, [word])) \
-                                GINT_DETAIL_SCALAR_PAIR(2, 32, 40, GINT_DETAIL_SCALAR_NEXT(next, [word])) \
-                                    GINT_DETAIL_SCALAR_PAIR(3, 48, 56, GINT_DETAIL_SCALAR_NEXT(next, [word])) \
-                                        GINT_DETAIL_SCALAR_PAIR(4, 64, 72, GINT_DETAIL_SCALAR_NEXT(next, [word])) \
-                                            GINT_DETAIL_SCALAR_PAIR(5, 80, 88, GINT_DETAIL_SCALAR_NEXT(next, [word])) \
-                                                GINT_DETAIL_SCALAR_PAIR(6, 96, 104, GINT_DETAIL_SCALAR_NEXT(next, [word])) \
-                                                    GINT_DETAIL_SCALAR_PAIR(7, 112, 120, GINT_DETAIL_SCALAR_NEXT(next, [word])) \
-                    : "=&x"(pair0), \
-                      "=&x"(pair1), \
-                      "=&x"(pair2), \
-                      "=&x"(pair3), \
-                      "=&x"(pair4), \
-                      "=&x"(pair5), \
-                      "=&x"(pair6), \
-                      "=&x"(pair7), \
-                      [word] "=&r"(word), \
-                      [tmp] "=&x"(tmp) \
-                    : [src] "r"(lhs), [rhs] "r"(rhs), "m"(*reinterpret_cast<const uint64_t(*)[L]>(lhs)) \
-                    : "cc")
+#    define GINT_DETAIL_SCALAR_WORDS \
+        "+&r"(word0), "+&r"(word1), "+&r"(word2), "+&r"(word3), "+&r"(word4), "+&r"(word5), "+&r"(word6), "+&r"(word7)
+#    define GINT_DETAIL_SCALAR_TAIL(next) \
+        GINT_DETAIL_SCALAR_NEXT(next, 1) \
+        GINT_DETAIL_SCALAR_NEXT(next, 2) \
+        GINT_DETAIL_SCALAR_NEXT(next, 3) \
+        GINT_DETAIL_SCALAR_NEXT(next, 4) GINT_DETAIL_SCALAR_NEXT(next, 5) GINT_DETAIL_SCALAR_NEXT(next, 6) GINT_DETAIL_SCALAR_NEXT(next, 7)
+#    define GINT_DETAIL_SCALAR_LOW(first, next) \
+        __asm__(GINT_DETAIL_SCALAR_START(first, 0) GINT_DETAIL_SCALAR_TAIL(next) "setc %[carry]" \
+                : GINT_DETAIL_SCALAR_WORDS, [carry] "=q"(carry) \
+                : [rhs] "r"(rhs) \
+                : "cc")
+// Adding 255 to the saved 0 or 1 restores CF for both ADC and SBB.
+#    define GINT_DETAIL_SCALAR_HIGH(next) \
+        __asm__("{addb $-1, %[carry]|add %[carry], -1}\n\t" GINT_DETAIL_SCALAR_NEXT(next, 0) GINT_DETAIL_SCALAR_TAIL(next) \
+                : GINT_DETAIL_SCALAR_WORDS, [carry] "+&q"(carry) \
+                : \
+                : "cc")
     if (L == 16)
     {
-        using Pair = uint64_t __attribute__((vector_size(16)));
-        Pair pair0, pair1, pair2, pair3, pair4, pair5, pair6, pair7, tmp;
-        uint64_t word;
+        // Split the chain to fit the results into general-purpose registers.
+        uint8_t carry;
+        uint64_t word0 = lhs[0];
+        uint64_t word1 = lhs[1];
+        uint64_t word2 = lhs[2];
+        uint64_t word3 = lhs[3];
+        uint64_t word4 = lhs[4];
+        uint64_t word5 = lhs[5];
+        uint64_t word6 = lhs[6];
+        uint64_t word7 = lhs[7];
         if (Subtract)
-            GINT_DETAIL_SCALAR_ASM(sub, sbb);
+            GINT_DETAIL_SCALAR_LOW(sub, sbb);
         else
-            GINT_DETAIL_SCALAR_ASM(add, adc);
-        dst[0] = pair0[0];
-        dst[1] = pair0[1];
-        dst[2] = pair1[0];
-        dst[3] = pair1[1];
-        dst[4] = pair2[0];
-        dst[5] = pair2[1];
-        dst[6] = pair3[0];
-        dst[7] = pair3[1];
-        dst[8] = pair4[0];
-        dst[9] = pair4[1];
-        dst[10] = pair5[0];
-        dst[11] = pair5[1];
-        dst[12] = pair6[0];
-        dst[13] = pair6[1];
-        dst[14] = pair7[0];
-        dst[15] = pair7[1];
+            GINT_DETAIL_SCALAR_LOW(add, adc);
+        dst[0] = word0;
+        dst[1] = word1;
+        dst[2] = word2;
+        dst[3] = word3;
+        dst[4] = word4;
+        dst[5] = word5;
+        dst[6] = word6;
+        dst[7] = word7;
+
+        word0 = lhs[8];
+        word1 = lhs[9];
+        word2 = lhs[10];
+        word3 = lhs[11];
+        word4 = lhs[12];
+        word5 = lhs[13];
+        word6 = lhs[14];
+        word7 = lhs[15];
+        if (Subtract)
+            GINT_DETAIL_SCALAR_HIGH(sbb);
+        else
+            GINT_DETAIL_SCALAR_HIGH(adc);
+        dst[8] = word0;
+        dst[9] = word1;
+        dst[10] = word2;
+        dst[11] = word3;
+        dst[12] = word4;
+        dst[13] = word5;
+        dst[14] = word6;
+        dst[15] = word7;
         return;
     }
-#        undef GINT_DETAIL_SCALAR_ASM
-#    endif
+#    undef GINT_DETAIL_SCALAR_HIGH
+#    undef GINT_DETAIL_SCALAR_LOW
+#    undef GINT_DETAIL_SCALAR_TAIL
+#    undef GINT_DETAIL_SCALAR_WORDS
 #endif
     scalar_add_sub_loop<L, Subtract>(dst, lhs, rhs);
 }
 
 #if GINT_ARCH_AARCH64 && GINT_ENABLE_AARCH64_LIMB_ASM
 #    undef GINT_DETAIL_SCALAR_CHAIN
-#elif GINT_DETAIL_X86_64_GCC && !GINT_DETAIL_CLANG_FRONTEND && __GNUC__ >= 5
-#    undef GINT_DETAIL_SCALAR_PACK
-#    undef GINT_DETAIL_SCALAR_PAIR
 #endif
 #undef GINT_DETAIL_SCALAR_LOAD
 #undef GINT_DETAIL_SCALAR_START
