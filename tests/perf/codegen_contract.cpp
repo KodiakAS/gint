@@ -10,6 +10,7 @@
 #    error "The code-generation contract supports GCC and Clang only"
 #endif
 
+using gint::UInt256;
 using UInt512 = gint::integer<512, unsigned>;
 using UInt1024 = gint::integer<1024, unsigned>;
 
@@ -39,6 +40,91 @@ GINT_PERF_NOINLINE void gint_perf_sub_u64(gint::UInt256 * out, const gint::UInt2
 {
     *out = *lhs - rhs;
 }
+
+// Keep fixed symbol names while exercising the C++ indirect return ABI.
+#if defined(__clang__)
+#    pragma clang diagnostic push
+#    pragma clang diagnostic ignored "-Wreturn-type-c-linkage"
+#endif
+
+GINT_PERF_NOINLINE UInt256 gint_perf_add_u64_256_value(const UInt256 * lhs, std::uint64_t rhs)
+{
+    return *lhs + rhs;
+}
+
+GINT_PERF_NOINLINE UInt256 gint_perf_u64_add_256_value(std::uint64_t lhs, const UInt256 * rhs)
+{
+    return lhs + *rhs;
+}
+
+GINT_PERF_NOINLINE UInt256 gint_perf_sub_u64_256_value(const UInt256 * lhs, std::uint64_t rhs)
+{
+    return *lhs - rhs;
+}
+
+GINT_PERF_NOINLINE void gint_perf_add_u64_512(UInt512 * out, const UInt512 * lhs, std::uint64_t rhs)
+{
+    *out = *lhs + rhs;
+}
+
+GINT_PERF_NOINLINE UInt512 gint_perf_add_u64_512_value(const UInt512 * lhs, std::uint64_t rhs)
+{
+    return *lhs + rhs;
+}
+
+GINT_PERF_NOINLINE void gint_perf_u64_add_512(UInt512 * out, std::uint64_t lhs, const UInt512 * rhs)
+{
+    *out = lhs + *rhs;
+}
+
+GINT_PERF_NOINLINE UInt512 gint_perf_u64_add_512_value(std::uint64_t lhs, const UInt512 * rhs)
+{
+    return lhs + *rhs;
+}
+
+GINT_PERF_NOINLINE void gint_perf_sub_u64_512(UInt512 * out, const UInt512 * lhs, std::uint64_t rhs)
+{
+    *out = *lhs - rhs;
+}
+
+GINT_PERF_NOINLINE UInt512 gint_perf_sub_u64_512_value(const UInt512 * lhs, std::uint64_t rhs)
+{
+    return *lhs - rhs;
+}
+
+GINT_PERF_NOINLINE void gint_perf_add_u64_1024(UInt1024 * out, const UInt1024 * lhs, std::uint64_t rhs)
+{
+    *out = *lhs + rhs;
+}
+
+GINT_PERF_NOINLINE UInt1024 gint_perf_add_u64_1024_value(const UInt1024 * lhs, std::uint64_t rhs)
+{
+    return *lhs + rhs;
+}
+
+GINT_PERF_NOINLINE void gint_perf_u64_add_1024(UInt1024 * out, std::uint64_t lhs, const UInt1024 * rhs)
+{
+    *out = lhs + *rhs;
+}
+
+GINT_PERF_NOINLINE UInt1024 gint_perf_u64_add_1024_value(std::uint64_t lhs, const UInt1024 * rhs)
+{
+    return lhs + *rhs;
+}
+
+GINT_PERF_NOINLINE void gint_perf_sub_u64_1024(UInt1024 * out, const UInt1024 * lhs, std::uint64_t rhs)
+{
+    *out = *lhs - rhs;
+}
+
+GINT_PERF_NOINLINE UInt1024 gint_perf_sub_u64_1024_value(const UInt1024 * lhs, std::uint64_t rhs)
+{
+    return *lhs - rhs;
+}
+
+#if defined(__clang__)
+#    pragma clang diagnostic pop
+#endif
 
 GINT_PERF_NOINLINE void gint_perf_mul256(gint::UInt256 * out, const gint::UInt256 * lhs, const gint::UInt256 * rhs)
 {
