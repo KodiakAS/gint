@@ -21,24 +21,24 @@
     },
     "gint_perf_add_u64": {
       "max_instructions": {
-        "aarch64": 40,
-        "x86_64": 60
+        "aarch64": 14,
+        "x86_64": 24
       },
       "forbid_calls": true,
       "max_back_edges": 0
     },
     "gint_perf_u64_add": {
       "max_instructions": {
-        "aarch64": 40,
-        "x86_64": 60
+        "aarch64": 14,
+        "x86_64": 24
       },
       "forbid_calls": true,
       "max_back_edges": 0
     },
     "gint_perf_sub_u64": {
       "max_instructions": {
-        "aarch64": 40,
-        "x86_64": 60
+        "aarch64": 14,
+        "x86_64": 24
       },
       "forbid_calls": true,
       "max_back_edges": 0
@@ -376,6 +376,126 @@
         "x86_64": {}
       },
       "max_calls": 1
+    },
+    "gint_perf_add_u64_256_value": {
+      "max_instructions": {
+        "aarch64": 14,
+        "x86_64": 24
+      },
+      "forbid_calls": true,
+      "max_back_edges": 0
+    },
+    "gint_perf_u64_add_256_value": {
+      "max_instructions": {
+        "aarch64": 14,
+        "x86_64": 24
+      },
+      "forbid_calls": true,
+      "max_back_edges": 0
+    },
+    "gint_perf_sub_u64_256_value": {
+      "max_instructions": {
+        "aarch64": 14,
+        "x86_64": 24
+      },
+      "forbid_calls": true,
+      "max_back_edges": 0
+    },
+    "gint_perf_add_u64_512": {
+      "max_instructions": {
+        "aarch64": 26,
+        "x86_64": 42
+      },
+      "forbid_calls": true,
+      "max_back_edges": 0
+    },
+    "gint_perf_add_u64_512_value": {
+      "max_instructions": {
+        "aarch64": 26,
+        "x86_64": 42
+      },
+      "forbid_calls": true,
+      "max_back_edges": 0
+    },
+    "gint_perf_u64_add_512": {
+      "max_instructions": {
+        "aarch64": 26,
+        "x86_64": 42
+      },
+      "forbid_calls": true,
+      "max_back_edges": 0
+    },
+    "gint_perf_u64_add_512_value": {
+      "max_instructions": {
+        "aarch64": 26,
+        "x86_64": 42
+      },
+      "forbid_calls": true,
+      "max_back_edges": 0
+    },
+    "gint_perf_sub_u64_512": {
+      "max_instructions": {
+        "aarch64": 26,
+        "x86_64": 42
+      },
+      "forbid_calls": true,
+      "max_back_edges": 0
+    },
+    "gint_perf_sub_u64_512_value": {
+      "max_instructions": {
+        "aarch64": 26,
+        "x86_64": 42
+      },
+      "forbid_calls": true,
+      "max_back_edges": 0
+    },
+    "gint_perf_add_u64_1024": {
+      "max_instructions": {
+        "aarch64": 44,
+        "x86_64": 80
+      },
+      "forbid_calls": true,
+      "max_back_edges": 0
+    },
+    "gint_perf_add_u64_1024_value": {
+      "max_instructions": {
+        "aarch64": 44,
+        "x86_64": 80
+      },
+      "forbid_calls": true,
+      "max_back_edges": 0
+    },
+    "gint_perf_u64_add_1024": {
+      "max_instructions": {
+        "aarch64": 44,
+        "x86_64": 80
+      },
+      "forbid_calls": true,
+      "max_back_edges": 0
+    },
+    "gint_perf_u64_add_1024_value": {
+      "max_instructions": {
+        "aarch64": 44,
+        "x86_64": 80
+      },
+      "forbid_calls": true,
+      "max_back_edges": 0
+    },
+    "gint_perf_sub_u64_1024": {
+      "max_instructions": {
+        "aarch64": 44,
+        "x86_64": 80
+      },
+      "forbid_calls": true,
+      "max_back_edges": 0
+    },
+    "gint_perf_sub_u64_1024_value": {
+      "max_instructions": {
+        "aarch64": 44,
+        "x86_64": 80
+      },
+      "forbid_calls": true,
+      "max_back_edges": 0
     }
   }
 }

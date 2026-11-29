@@ -245,14 +245,13 @@ void check_scalar_add_sub()
     std::mt19937_64 rng(0xaddu + Bits);
     const uint64_t scalars[] = {0, 1, 2, uint64_t(1) << 63, ~uint64_t(0)};
     SCOPED_TRACE(::testing::Message() << "bits=" << Bits << ", signed=" << std::is_signed<Signed>::value);
-    // Keep every carry/borrow length at every width; random stress targets the UInt256/Int256 fast path.
+    // Exercise each chain length and add random samples at 256 bits.
     const unsigned samples = Bits == 256 ? 48 : 2 + 2 * (Bits / 64);
     for (unsigned sample = 0; sample < samples; ++sample)
     {
         std::array<uint64_t, Bits / 64> words = {{0}};
         for (size_t i = 0; i < words.size(); ++i)
             words[i] = sample == 0 ? 0 : sample == 1 ? ~uint64_t(0) : rng();
-        // Exercise every possible carry/borrow-chain length, including full wraparound.
         if (sample >= 2 && sample < 2 + 2 * words.size())
             for (size_t i = 0; i <= (sample - 2) / 2; ++i)
                 words[i] = sample % 2 ? ~uint64_t(0) : 0;
@@ -280,10 +279,19 @@ void check_scalar_add_sub()
             EXPECT_EQ(value + scalar, expected_sum);
             EXPECT_EQ(scalar + value, expected_sum);
             EXPECT_EQ(value - scalar, expected_difference);
-            // Compound assignment uses the existing wide path: keep one boundary smoke per instantiation.
+            Int assigned = value;
+            assigned = assigned + scalar;
+            EXPECT_EQ(assigned, expected_sum);
+            assigned = scalar + value;
+            EXPECT_EQ(assigned, expected_sum);
+            assigned = assigned - scalar;
+            EXPECT_EQ(assigned, value);
+            assigned = value;
+            assigned = assigned - scalar;
+            EXPECT_EQ(assigned, expected_difference);
             if (sample == 1)
             {
-                Int assigned = value;
+                assigned = value;
                 assigned += scalar;
                 EXPECT_EQ(assigned, expected_sum);
                 assigned = value;
@@ -293,6 +301,43 @@ void check_scalar_add_sub()
         }
     }
 }
+template <typename Int, typename Scalar>
+void check_scalar_overload(Scalar scalar)
+{
+    const Int wide_scalar(scalar);
+    const Int lhs = (Int(1) << (Int::bits - 64)) | Int(27);
+    static_assert(std::is_same<decltype(lhs + scalar), Int>::value, "scalar addition returns the wide type");
+    static_assert(std::is_same<decltype(scalar + lhs), Int>::value, "commuted scalar addition returns the wide type");
+    static_assert(std::is_same<decltype(lhs - scalar), Int>::value, "scalar subtraction returns the wide type");
+    EXPECT_EQ(Int(lhs) + scalar, lhs + wide_scalar);
+    EXPECT_EQ(scalar + Int(lhs), wide_scalar + lhs);
+    EXPECT_EQ(Int(lhs) - scalar, lhs - wide_scalar);
+}
+
+template <size_t Bits>
+void check_scalar_overloads()
+{
+    using Int = gint::integer<Bits, signed>;
+    const uint64_t one = 1;
+    SCOPED_TRACE(Bits);
+    EXPECT_EQ(std::numeric_limits<Int>::max() + one, std::numeric_limits<Int>::min());
+    EXPECT_EQ(std::numeric_limits<Int>::min() - one, std::numeric_limits<Int>::max());
+    check_scalar_overload<Int>(~uint64_t(0));
+    check_scalar_overload<Int>(~0UL);
+    check_scalar_overload<Int>(~0ULL);
+    check_scalar_overload<Int>(static_cast<signed char>(-3));
+    check_scalar_overload<Int>(static_cast<unsigned char>(255));
+    check_scalar_overload<Int>(true);
+    check_scalar_overload<Int>(-(static_cast<__int128>(1) << 80));
+    check_scalar_overload<Int>(static_cast<unsigned __int128>(1) << 100);
+    check_scalar_overload<Int>(-5.75);
+    Int value = 10;
+    value += static_cast<short>(-3);
+    EXPECT_EQ(value, Int(7));
+    value -= static_cast<short>(-3);
+    EXPECT_EQ(value, Int(10));
+}
+
 } // namespace
 
 TEST(WideIntegerArithmetic, U64ScalarCarryBorrowAllWidths)
@@ -309,15 +354,37 @@ TEST(WideIntegerArithmetic, U64ScalarCarryBorrowAllWidths)
     check_scalar_add_sub<1024, unsigned>();
 }
 
+TEST(WideIntegerArithmetic, ScalarOverloadsAndSignedWrap)
+{
+    check_scalar_overloads<64>();
+    check_scalar_overloads<128>();
+    check_scalar_overloads<256>();
+    check_scalar_overloads<512>();
+    check_scalar_overloads<1024>();
+}
+
 #if __cplusplus >= 201402L
 template <typename U, typename I>
 constexpr bool constexpr_u64_scalar_add_sub_works()
 {
     const uint64_t one = 1;
     const U all = ~U(0);
-    return all + one == U(0) && one + all == U(0) && U(0) - one == all && I(-1) + one == I(0) && one + I(-1) == I(0) && I(0) - one == I(-1)
+    const uint64_t largest = ~uint64_t(0);
+    return U(0) + largest == U(largest) && U(largest) - largest == U(0) && U(7) + uint64_t(0) == U(7)
+        && std::numeric_limits<I>::max() + one == std::numeric_limits<I>::min()
+        && std::numeric_limits<I>::min() - one == std::numeric_limits<I>::max() && all + one == U(0) && one + all == U(0)
+        && U(0) - one == all && I(-1) + one == I(0) && one + I(-1) == I(0) && I(0) - one == I(-1)
         && (U(1) << (U::bits - 64)) - one == (all >> 64);
 }
 static_assert(constexpr_u64_scalar_add_sub_works<gint::UInt128, gint::Int128>(), "128-bit U64 scalar carry/borrow must remain constexpr");
 static_assert(constexpr_u64_scalar_add_sub_works<gint::UInt256, gint::Int256>(), "256-bit U64 scalar carry/borrow must remain constexpr");
+static_assert(
+    constexpr_u64_scalar_add_sub_works<gint::integer<64, unsigned>, gint::integer<64, signed>>(),
+    "64-bit U64 scalar carry/borrow must remain constexpr");
+static_assert(
+    constexpr_u64_scalar_add_sub_works<gint::integer<512, unsigned>, gint::integer<512, signed>>(),
+    "512-bit U64 scalar carry/borrow must remain constexpr");
+static_assert(
+    constexpr_u64_scalar_add_sub_works<gint::integer<1024, unsigned>, gint::integer<1024, signed>>(),
+    "1024-bit U64 scalar carry/borrow must remain constexpr");
 #endif

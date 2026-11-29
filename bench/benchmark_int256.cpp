@@ -175,6 +175,111 @@ static void Add_WidePlusU64(benchmark::State & state)
     }
 }
 
+template <typename Int>
+static void Add_U64PlusWide(benchmark::State & state)
+{
+    static const auto data = []
+    {
+        std::array<std::pair<Int, uint64_t>, kDataN> pairs{};
+        std::mt19937_64 rng(kSeedBase ^ 0x414444554C3634ull);
+        for (auto & pair : pairs)
+            pair = {random_wide<Int>(rng), rng()};
+        return pairs;
+    }();
+    size_t i = 0;
+    for (auto _ : state)
+    {
+        const auto & pair = data[i++ & (kDataN - 1)];
+        benchmark::DoNotOptimize(pair.second + pair.first);
+    }
+}
+
+enum class ScalarOperation
+{
+    WidePlus,
+    ScalarPlus,
+    WideMinus
+};
+
+template <typename Int, ScalarOperation Operation>
+static void ScalarChain(benchmark::State & state)
+{
+    const size_t length = static_cast<size_t>(state.range(0));
+    const uint64_t scalar = state.range(1) == 2 ? std::numeric_limits<uint64_t>::max() : static_cast<uint64_t>(state.range(1));
+    constexpr bool subtract = Operation == ScalarOperation::WideMinus;
+    std::mt19937_64 rng(kSeedBase ^ 0x5343414C4152ull);
+    std::array<Int, kDataN> data{};
+    for (auto & value : data)
+    {
+        std::array<uint64_t, kBenchLimbs> words{};
+        for (auto & word : words)
+            word = rng();
+        if (scalar != 0)
+        {
+            words[0] = length == 0 ? (subtract ? scalar : 0) : (subtract ? scalar - 1 : uint64_t(0) - scalar);
+            for (size_t i = 1; i < length; ++i)
+                words[i] = subtract ? 0 : std::numeric_limits<uint64_t>::max();
+            if (length > 0 && length < kBenchLimbs)
+                words[length] = subtract ? (words[length] | 1) : (words[length] & ~uint64_t(1));
+        }
+        value = assemble_words<Int>(words);
+    }
+
+    size_t i = 0;
+    for (auto _ : state)
+    {
+        const auto & value = data[i++ & (kDataN - 1)];
+        if constexpr (subtract)
+            benchmark::DoNotOptimize(value - scalar);
+        else if constexpr (Operation == ScalarOperation::ScalarPlus)
+            benchmark::DoNotOptimize(scalar + value);
+        else
+            benchmark::DoNotOptimize(value + scalar);
+    }
+}
+
+template <typename Int, bool Subtract>
+static void ScalarAssign(benchmark::State & state)
+{
+    std::mt19937_64 rng(kSeedBase ^ 0x41535349474Eull);
+    Int value = random_wide<Int>(rng);
+    std::array<uint64_t, kDataN> scalars{};
+    for (auto & scalar : scalars)
+        scalar = rng();
+
+    size_t i = 0;
+    for (auto _ : state)
+    {
+        const uint64_t scalar = scalars[i++ & (kDataN - 1)];
+        if constexpr (Subtract)
+            value -= scalar;
+        else
+            value += scalar;
+        benchmark::DoNotOptimize(value);
+    }
+}
+
+template <typename Int>
+void RegisterScalarChains(const std::string & library)
+{
+    const auto register_chain = [&](const char * name, auto operation)
+    {
+        auto * entry = benchmark::RegisterBenchmark((name + library).c_str(), operation);
+        entry->ArgNames({"propagate", "scalar_case"})->Args({0, 0});
+        const auto add_length = [&](int64_t length) { entry->Args({length, 1})->Args({length, 2}); };
+        add_length(0);
+        add_length(1);
+        if constexpr (kBenchLimbs > 2)
+            add_length(kBenchLimbs / 2);
+        add_length(kBenchLimbs);
+    };
+    register_chain("Add/WidePlusU64Chain", &ScalarChain<Int, ScalarOperation::WidePlus>);
+    register_chain("Add/U64PlusWideChain", &ScalarChain<Int, ScalarOperation::ScalarPlus>);
+    register_chain("Sub/WideMinusU64Chain", &ScalarChain<Int, ScalarOperation::WideMinus>);
+    benchmark::RegisterBenchmark(("AddAssign/U64" + library).c_str(), &ScalarAssign<Int, false>);
+    benchmark::RegisterBenchmark(("SubAssign/U64" + library).c_str(), &ScalarAssign<Int, true>);
+}
+
 // -------- Mixed-operand: wide * u64 (compare) --------
 // Use fully random wide 'a' to avoid accidentally benchmarking a degenerate one-limb case.
 template <typename Int>
@@ -1452,6 +1557,7 @@ int main(int argc, char ** argv)
     // Addition
     REG_CASE("Add/NoCarry", Add_NoCarry);
     REG_CASE("Add/FullCarry", Add_FullCarry);
+    REG_CASE("Add/U64PlusWide", Add_U64PlusWide);
 
     // Subtraction
     REG_CASE("Sub/NoBorrow", Sub_NoBorrow);
@@ -1518,6 +1624,13 @@ int main(int argc, char ** argv)
         REG_CASE("Sub/WideMinusU64", Sub_WideMinusU64);
         REG_CASE("Mul/WideTimesU32", Mul_WideTimesU32);
         REG_CASE("Equal/LowDifferent", Equal_LowDifferent);
+        RegisterScalarChains<WInt>("/gint");
+#ifdef GINT_ENABLE_CH_COMPARE
+        RegisterScalarChains<CInt>("/ClickHouse");
+#endif
+#ifdef GINT_ENABLE_BOOST_COMPARE
+        RegisterScalarChains<BInt>("/Boost");
+#endif
         REG_CASE("Div/LargeDivisor128", Div_LargeDivisor128);
         REG_CASE("Div/SimilarMagnitude2", Div_SimilarMagnitude2);
         REG_CASE("DivMod/SimilarMagnitude", DivMod_SimilarMagnitude);

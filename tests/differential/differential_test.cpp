@@ -98,6 +98,68 @@ void verify_division_oracle_against_native()
 }
 
 template <size_t Bits>
+size_t verify_scalar_chains()
+{
+    using namespace gint_differential;
+    using UInt = gint::integer<Bits, unsigned>;
+    constexpr size_t limbs = Bits / 64;
+    using Reference = reference_uint<limbs>;
+    constexpr uint64_t seed = 0xa66b0;
+    deterministic_rng rng(seed);
+    const uint64_t max = std::numeric_limits<uint64_t>::max();
+    const uint64_t scalars[] = {0, 1, max, rng.next() | 1};
+    size_t checks = 0;
+    for (size_t length = 0; length <= limbs; ++length)
+    {
+        Reference initial;
+        for (auto & word : initial.limbs)
+            word = rng.next();
+        for (uint64_t scalar : scalars)
+        {
+            Reference addend = initial;
+            Reference minuend = initial;
+            if (scalar != 0)
+            {
+                addend.limbs[0] = length == 0 ? max - scalar : uint64_t(0) - scalar;
+                minuend.limbs[0] = length == 0 ? scalar : scalar - 1;
+                for (size_t i = 1; i < length; ++i)
+                {
+                    addend.limbs[i] = max;
+                    minuend.limbs[i] = 0;
+                }
+                if (length > 0 && length < limbs)
+                {
+                    addend.limbs[length] &= max - 1;
+                    minuend.limbs[length] |= 1;
+                }
+            }
+
+            Reference operand;
+            operand.limbs[0] = scalar;
+            const Reference difference = wide_reference_subtract(minuend, operand);
+            wide_reference_negate(operand);
+            const Reference sum = wide_reference_subtract(addend, operand);
+            const UInt for_add = gint_from_reference<UInt>(addend);
+            const UInt for_subtract = gint_from_reference<UInt>(minuend);
+            try
+            {
+                require(equal_wide_unsigned_bits(for_add + scalar, sum), "wide + u64 differs from oracle");
+                require(equal_wide_unsigned_bits(scalar + for_add, sum), "u64 + wide differs from oracle");
+                require(equal_wide_unsigned_bits(for_subtract - scalar, difference), "wide - u64 differs from oracle");
+            }
+            catch (const std::exception &)
+            {
+                std::cerr << "scalar chain failure: bits=" << Bits << ", seed=" << seed << ", length=" << length << ", scalar=" << scalar
+                          << '\n';
+                throw;
+            }
+            ++checks;
+        }
+    }
+    return checks;
+}
+
+template <size_t Bits>
 size_t verify_unsigned_division_normalization()
 {
     using namespace gint_differential;
@@ -587,6 +649,8 @@ int main(int argc, char ** argv)
     {
         const size_t iterations_per_seed = argc > 1 ? parse_iterations(argv[1]) : 512;
         verify_division_oracle_against_native();
+        const size_t scalar_cases = verify_scalar_chains<64>() + verify_scalar_chains<128>() + verify_scalar_chains<256>()
+            + verify_scalar_chains<512>() + verify_scalar_chains<1024>();
         size_t division_cases = verify_unsigned_division_normalization<128>();
         division_cases += verify_unsigned_division_normalization<256>();
         division_cases += verify_unsigned_division_normalization<512>();
@@ -646,7 +710,7 @@ int main(int argc, char ** argv)
         }
 
         std::cout << "differential checks passed: " << total << " deterministic cases, " << division_cases
-                  << " division normalization cases\n";
+                  << " division normalization cases, " << scalar_cases << " scalar add/sub cases\n";
         return 0;
     }
     catch (const std::exception & error)

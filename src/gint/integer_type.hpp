@@ -84,6 +84,31 @@ private:
     };
     explicit integer(uninitialized_tag) noexcept { }
 
+    template <bool Subtract>
+    struct scalar_add_sub_tag
+    {
+    };
+
+    template <bool Subtract>
+    GINT_FORCE_INLINE integer(scalar_add_sub_tag<Subtract>, const integer & lhs, limb_type rhs) noexcept
+    {
+        detail::scalar_add_sub_runtime<limbs, Subtract>(data_, lhs.data_, rhs);
+    }
+
+    template <bool Subtract>
+    static GINT_CONSTEXPR14 GINT_FORCE_INLINE integer scalar_add_sub(const integer & lhs, limb_type rhs) noexcept
+    {
+        if (limbs == 1)
+            return integer(Subtract ? lhs.data_[0] - rhs : lhs.data_[0] + rhs);
+        if (limbs == 2)
+            return integer(Subtract ? detail::load_u128(lhs.data_) - rhs : detail::load_u128(lhs.data_) + rhs);
+        if (!detail::use_constexpr_limb_path())
+            return integer(scalar_add_sub_tag<Subtract>{}, lhs, rhs);
+        integer result;
+        detail::scalar_add_sub_loop<limbs, Subtract>(result.data_, lhs.data_, rhs);
+        return result;
+    }
+
     template <typename T>
     struct is_limb_scalar
         : std::integral_constant<bool, detail::is_integral<T>::value && !std::is_same<T, bool>::value && sizeof(T) <= sizeof(limb_type)>
@@ -970,25 +995,12 @@ public:
         return result;
     }
 
-    GINT_CONSTEXPR14 friend integer operator+(integer lhs, limb_type rhs) noexcept
+    GINT_CONSTEXPR14 friend GINT_FORCE_INLINE integer operator+(const integer & lhs, limb_type rhs) noexcept
     {
-        if (detail::use_fixed_limb_add_sub<limbs>())
-        {
-            integer result;
-            detail::add_limbs4_by_limb(result.data_, lhs.data_, rhs);
-            return result;
-        }
-        if (limbs == 2)
-            return integer(detail::load_u128(lhs.data_) + rhs);
-        const limb_type old = lhs.data_[0];
-        lhs.data_[0] += rhs;
-        limb_type carry = lhs.data_[0] < old;
-        for (size_t i = 1; i < limbs && carry; ++i)
-            carry = ++lhs.data_[i] == 0;
-        return lhs;
+        return scalar_add_sub<false>(lhs, rhs);
     }
 
-    GINT_CONSTEXPR14 friend integer operator+(limb_type lhs, integer rhs) noexcept { return rhs + lhs; }
+    GINT_CONSTEXPR14 friend GINT_FORCE_INLINE integer operator+(limb_type lhs, const integer & rhs) noexcept { return rhs + lhs; }
 
     template <typename T, typename std::enable_if<detail::is_integral<T>::value, int>::type = 0>
     friend GINT_CONSTEXPR14 integer operator+(const integer & lhs, T rhs) noexcept
@@ -1027,26 +1039,9 @@ public:
         return result;
     }
 
-    GINT_CONSTEXPR14 friend integer operator-(integer lhs, limb_type rhs) noexcept
+    GINT_CONSTEXPR14 friend GINT_FORCE_INLINE integer operator-(const integer & lhs, limb_type rhs) noexcept
     {
-        if (detail::use_fixed_limb_add_sub<limbs>())
-        {
-            integer result;
-            detail::sub_limbs4_by_limb_for_scalar(result.data_, lhs.data_, rhs);
-            return result;
-        }
-        if (limbs == 2)
-            return integer(detail::load_u128(lhs.data_) - rhs);
-        const limb_type old = lhs.data_[0];
-        lhs.data_[0] -= rhs;
-        limb_type borrow = old < rhs;
-        for (size_t i = 1; i < limbs && borrow; ++i)
-        {
-            const limb_type current = lhs.data_[i];
-            --lhs.data_[i];
-            borrow = current == 0;
-        }
-        return lhs;
+        return scalar_add_sub<true>(lhs, rhs);
     }
 
     template <typename T, typename std::enable_if<detail::is_integral<T>::value, int>::type = 0>
