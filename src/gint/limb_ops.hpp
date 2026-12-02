@@ -660,7 +660,7 @@ GINT_FORCE_INLINE void scalar_add_sub_runtime<4, false>(uint64_t * dst, const ui
             "adcs %2, %2, xzr\n\t"
             "adc  %3, %3, xzr\n\t"
             : "=&r"(dst[0]), "=&r"(dst[1]), "=&r"(dst[2]), "=&r"(dst[3])
-            : [src] "r"(lhs), [rhs] "r"(rhs), "m"(*reinterpret_cast<const uint64_t (*)[4]>(lhs))
+            : [src] "r"(lhs), [rhs] "r"(rhs), "m"(*reinterpret_cast<const uint64_t(*)[4]>(lhs))
             : "cc");
 }
 
@@ -674,7 +674,7 @@ GINT_FORCE_INLINE void scalar_add_sub_runtime<4, true>(uint64_t * dst, const uin
             "sbcs %2, %2, xzr\n\t"
             "sbc  %3, %3, xzr\n\t"
             : "=&r"(dst[0]), "=&r"(dst[1]), "=&r"(dst[2]), "=&r"(dst[3])
-            : [src] "r"(lhs), [rhs] "r"(rhs), "m"(*reinterpret_cast<const uint64_t (*)[4]>(lhs))
+            : [src] "r"(lhs), [rhs] "r"(rhs), "m"(*reinterpret_cast<const uint64_t(*)[4]>(lhs))
             : "cc");
 }
 
@@ -694,7 +694,7 @@ GINT_FORCE_INLINE void scalar_add_sub_runtime<8, false>(uint64_t * dst, const ui
             "adcs %6, %6, xzr\n\t"
             "adc  %7, %7, xzr\n\t"
             : "=&r"(dst[0]), "=&r"(dst[1]), "=&r"(dst[2]), "=&r"(dst[3]), "=&r"(dst[4]), "=&r"(dst[5]), "=&r"(dst[6]), "=&r"(dst[7])
-            : [src] "r"(lhs), [rhs] "r"(rhs), "m"(*reinterpret_cast<const uint64_t (*)[8]>(lhs))
+            : [src] "r"(lhs), [rhs] "r"(rhs), "m"(*reinterpret_cast<const uint64_t(*)[8]>(lhs))
             : "cc");
 }
 
@@ -714,7 +714,7 @@ GINT_FORCE_INLINE void scalar_add_sub_runtime<8, true>(uint64_t * dst, const uin
             "sbcs %6, %6, xzr\n\t"
             "sbc  %7, %7, xzr\n\t"
             : "=&r"(dst[0]), "=&r"(dst[1]), "=&r"(dst[2]), "=&r"(dst[3]), "=&r"(dst[4]), "=&r"(dst[5]), "=&r"(dst[6]), "=&r"(dst[7])
-            : [src] "r"(lhs), [rhs] "r"(rhs), "m"(*reinterpret_cast<const uint64_t (*)[8]>(lhs))
+            : [src] "r"(lhs), [rhs] "r"(rhs), "m"(*reinterpret_cast<const uint64_t(*)[8]>(lhs))
             : "cc");
 }
 
@@ -761,7 +761,7 @@ GINT_FORCE_INLINE void scalar_add_sub_runtime<16, false>(uint64_t * dst, const u
               "=&r"(dst[13]),
               "=&r"(dst[14]),
               "=&r"(dst[15])
-            : [src] "r"(lhs), [rhs] "r"(rhs), "m"(*reinterpret_cast<const uint64_t (*)[16]>(lhs))
+            : [src] "r"(lhs), [rhs] "r"(rhs), "m"(*reinterpret_cast<const uint64_t(*)[16]>(lhs))
             : "cc");
 }
 
@@ -808,7 +808,7 @@ GINT_FORCE_INLINE void scalar_add_sub_runtime<16, true>(uint64_t * dst, const ui
               "=&r"(dst[13]),
               "=&r"(dst[14]),
               "=&r"(dst[15])
-            : [src] "r"(lhs), [rhs] "r"(rhs), "m"(*reinterpret_cast<const uint64_t (*)[16]>(lhs))
+            : [src] "r"(lhs), [rhs] "r"(rhs), "m"(*reinterpret_cast<const uint64_t(*)[16]>(lhs))
             : "cc");
 }
 
