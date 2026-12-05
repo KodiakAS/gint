@@ -1,0 +1,27 @@
+name: PR title
+
+on:
+  pull_request:
+    types: [opened, edited, reopened, synchronize]
+
+permissions: {}
+
+jobs:
+  pr-title:
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Check pull request title
+        env:
+          PR_TITLE: ${{ github.event.pull_request.title }}
+        run: |
+          format='^(feat|fix|perf|refactor|docs|break): [^[:space:]].*$'
+          tag='(\[(codex|ai)\]|^[^:]+: (codex|ai)(:|$)|[[:space:]][-–—][[:space:]](codex|ai)$)'
+          if [[ ! "$PR_TITLE" =~ $format ]]; then
+            echo 'Use feat, fix, perf, refactor, docs, or break followed by a colon and a descriptive title.'
+            exit 1
+          fi
+          shopt -s nocasematch
+          if [[ "$PR_TITLE" =~ $tag ]]; then
+            echo 'Leave out standalone AI and Codex tags.'
+            exit 1
+          fi

@@ -20,6 +20,7 @@
       "max_back_edges": 0
     },
     "gint_perf_add_u64": {
+      "max_stack_store_bytes": 31,
       "max_instructions": {
         "aarch64": 14,
         "x86_64": 24
@@ -28,6 +29,7 @@
       "max_back_edges": 0
     },
     "gint_perf_u64_add": {
+      "max_stack_store_bytes": 31,
       "max_instructions": {
         "aarch64": 14,
         "x86_64": 24
@@ -36,6 +38,7 @@
       "max_back_edges": 0
     },
     "gint_perf_sub_u64": {
+      "max_stack_store_bytes": 31,
       "max_instructions": {
         "aarch64": 14,
         "x86_64": 24
@@ -378,6 +381,7 @@
       "max_calls": 1
     },
     "gint_perf_add_u64_256_value": {
+      "max_stack_store_bytes": 31,
       "max_instructions": {
         "aarch64": 14,
         "x86_64": 24
@@ -386,6 +390,7 @@
       "max_back_edges": 0
     },
     "gint_perf_u64_add_256_value": {
+      "max_stack_store_bytes": 31,
       "max_instructions": {
         "aarch64": 14,
         "x86_64": 24
@@ -394,6 +399,7 @@
       "max_back_edges": 0
     },
     "gint_perf_sub_u64_256_value": {
+      "max_stack_store_bytes": 31,
       "max_instructions": {
         "aarch64": 14,
         "x86_64": 24
@@ -402,6 +408,7 @@
       "max_back_edges": 0
     },
     "gint_perf_add_u64_512": {
+      "max_stack_store_bytes": 63,
       "max_instructions": {
         "aarch64": 26,
         "x86_64": 42
@@ -410,6 +417,7 @@
       "max_back_edges": 0
     },
     "gint_perf_add_u64_512_value": {
+      "max_stack_store_bytes": 63,
       "max_instructions": {
         "aarch64": 26,
         "x86_64": 42
@@ -418,6 +426,7 @@
       "max_back_edges": 0
     },
     "gint_perf_u64_add_512": {
+      "max_stack_store_bytes": 63,
       "max_instructions": {
         "aarch64": 26,
         "x86_64": 42
@@ -426,6 +435,7 @@
       "max_back_edges": 0
     },
     "gint_perf_u64_add_512_value": {
+      "max_stack_store_bytes": 63,
       "max_instructions": {
         "aarch64": 26,
         "x86_64": 42
@@ -434,6 +444,7 @@
       "max_back_edges": 0
     },
     "gint_perf_sub_u64_512": {
+      "max_stack_store_bytes": 63,
       "max_instructions": {
         "aarch64": 26,
         "x86_64": 42
@@ -442,6 +453,7 @@
       "max_back_edges": 0
     },
     "gint_perf_sub_u64_512_value": {
+      "max_stack_store_bytes": 63,
       "max_instructions": {
         "aarch64": 26,
         "x86_64": 42
@@ -450,6 +462,7 @@
       "max_back_edges": 0
     },
     "gint_perf_add_u64_1024": {
+      "max_stack_store_bytes": 127,
       "max_instructions": {
         "aarch64": 44,
         "x86_64": 80
@@ -458,6 +471,7 @@
       "max_back_edges": 0
     },
     "gint_perf_add_u64_1024_value": {
+      "max_stack_store_bytes": 127,
       "max_instructions": {
         "aarch64": 44,
         "x86_64": 80
@@ -466,6 +480,7 @@
       "max_back_edges": 0
     },
     "gint_perf_u64_add_1024": {
+      "max_stack_store_bytes": 127,
       "max_instructions": {
         "aarch64": 44,
         "x86_64": 80
@@ -474,6 +489,7 @@
       "max_back_edges": 0
     },
     "gint_perf_u64_add_1024_value": {
+      "max_stack_store_bytes": 127,
       "max_instructions": {
         "aarch64": 44,
         "x86_64": 80
@@ -482,6 +498,7 @@
       "max_back_edges": 0
     },
     "gint_perf_sub_u64_1024": {
+      "max_stack_store_bytes": 127,
       "max_instructions": {
         "aarch64": 44,
         "x86_64": 80
@@ -490,6 +507,7 @@
       "max_back_edges": 0
     },
     "gint_perf_sub_u64_1024_value": {
+      "max_stack_store_bytes": 127,
       "max_instructions": {
         "aarch64": 44,
         "x86_64": 80

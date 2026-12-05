@@ -432,6 +432,56 @@ def count_disallowed_calls(calls, cold_call_budget):
     return disallowed
 
 
+X86_STACK_SLOT = re.compile(r"\(%(rsp|rbp)\)$")
+X86_FRAME_SETUP = re.compile(r"movq?\s+%rsp,\s*%rbp(?:\s|$)")
+X86_VECTOR_REGISTER = re.compile(r"%([xyz])mm\d+\b")
+X86_STORE_WIDTHS = {
+    "movb": 1, "movw": 2, "movl": 4, "movq": 8,
+    "movd": 4, "movss": 4, "movsd": 8, "movabsq": 8,
+}
+ARM_STACK_SLOT = re.compile(r"\[(sp|x29)(?:\s*,|\])")
+ARM_REGISTER_WIDTHS = {"b": 1, "h": 2, "s": 4, "w": 4, "d": 8, "x": 8, "q": 16}
+
+
+def stack_store_bytes(instructions, architecture):
+    """Count bytes in explicit, direct stack stores in an optimized probe."""
+    total = 0
+    if architecture == "aarch64":
+        frame_pointer = any(
+            re.match(r"(?:mov|add)\s+x29,\s*sp\b", item["instruction"])
+            for item in instructions
+        )
+        for item in instructions:
+            mnemonic, operands = split_instruction(item["instruction"])
+            if not mnemonic.startswith(("str", "stur", "stp", "stnp")):
+                continue
+            slot = ARM_STACK_SLOT.search(operands)
+            if not slot or (slot.group(1) == "x29" and not frame_pointer):
+                continue
+            registers = operands[:slot.start()].strip().rstrip(",").split(",")
+            width = {"b": 1, "h": 2}.get(mnemonic[-1])
+            total += sum(width or ARM_REGISTER_WIDTHS.get(register.strip()[:1], 0) for register in registers)
+        return total
+
+    frame_pointer = any(X86_FRAME_SETUP.match(item["instruction"]) for item in instructions)
+    for item in instructions:
+        instruction = item["instruction"].split("#", 1)[0].split("//", 1)[0].strip()
+        mnemonic, operands = split_instruction(instruction)
+        mnemonic = mnemonic.lstrip("v")
+        if not mnemonic.startswith("mov") or "," not in operands:
+            continue
+        rhs, destination = operands.rsplit(",", 1)
+        slot = X86_STACK_SLOT.search(destination.strip())
+        if not slot or (slot.group(1) == "rbp" and not frame_pointer):
+            continue
+        width = X86_STORE_WIDTHS.get(mnemonic)
+        if width is None:
+            vector = X86_VECTOR_REGISTER.search(rhs)
+            width = {"x": 16, "y": 32, "z": 64}.get(vector.group(1), 0) if vector else 0
+        total += width
+    return total
+
+
 def evaluate_contract(functions, contract, architecture, target=None):
     """Build a machine-readable report and return all violations."""
     is_macho = is_macho_target(target)
@@ -462,6 +512,15 @@ def evaluate_contract(functions, contract, architecture, target=None):
             "calls": calls,
             "back_edges": back_edges,
         }
+
+        if "max_stack_store_bytes" in requirements:
+            stack_limit = requirements["max_stack_store_bytes"]
+            stored = stack_store_bytes(parsed["instructions"], architecture)
+            results[name].update(stack_store_bytes=stored, max_stack_store_bytes=stack_limit)
+            if stored > stack_limit:
+                violations.append(
+                    "{0}: {1} stack store bytes exceeds budget {2}".format(name, stored, stack_limit)
+                )
 
         if count == 0:
             violations.append("{0}: no instructions parsed".format(name))

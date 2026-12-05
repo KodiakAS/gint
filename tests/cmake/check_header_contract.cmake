@@ -18,6 +18,9 @@ execute_process(
         -Wall
         -Wextra
         -Werror
+        "-DGINT_EXPECT_VERSION_MAJOR=${GINT_EXPECT_VERSION_MAJOR}"
+        "-DGINT_EXPECT_VERSION_MINOR=${GINT_EXPECT_VERSION_MINOR}"
+        "-DGINT_EXPECT_VERSION_PATCH=${GINT_EXPECT_VERSION_PATCH}"
         "-I${single_header_include}"
         -c "${source}"
         -o "${output_dir}/single-header.o"

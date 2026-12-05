@@ -6,13 +6,10 @@
 
 ## 版本同步
 
-- 版本格式为 `MAJOR.MINOR.PATCH`，Git tag 为 `vMAJOR.MINOR.PATCH`。
-- 同时更新 `CMakeLists.txt` 的 `project(... VERSION ...)` 与
-  `src/gint/prelude.hpp` 的 `GINT_VERSION_MAJOR/MINOR/PATCH`，再运行
-  `make amalgamate` 并核对生成的 `include/gint/gint.h`。
-- `GINT_VERSION` 保持 `major * 10000 + minor * 100 + patch` 编码。
-- package 兼容规则遵守[版本策略](SUPPORT.md#0x-维护策略)；改变规则时同步
-  升级指南和变更记录。
+- 在[公共版本宏](../src/gint/prelude.hpp)更新版本后执行 `make amalgamate`。
+  CMake package 从同一来源取得版本，consumer 测试校验交付头。
+- 发布 tag 使用 `vMAJOR.MINOR.PATCH`。package 兼容规则见
+  [版本策略](SUPPORT.md#0x-维护策略)。
 
 ## 发布候选检查
 
@@ -27,7 +24,7 @@
 4. 验证 CMake 3.13 package contract，以及 `gint.h` 独立和重复包含。
 5. 若修改 hot path，按[基准测试](BENCHMARKS.md)完成受影响架构的 codegen
    contract 和同环境前后采样；未经解释的退化不能进入发布。
-6. 检查安装清单与下一节完全一致，且没有 `.a/.so/.dylib/.dll/.lib`。
+6. 通过[安装清单检查](#安装清单)。
 7. 将本次 CHANGELOG 条目的 `Unreleased` 替换为发布日期 `YYYY-MM-DD`；等待这个
    最终发布提交的全部 CI 与 review 通过，并确认本地提交、PR head 和验证对象一致。
 
@@ -35,24 +32,10 @@
 
 ## 安装清单
 
-标准安装必须且只能产生：
-
-```text
-<prefix>/<includedir>/gint/gint.h
-<prefix>/<libdir>/cmake/gint/gintConfig.cmake
-<prefix>/<libdir>/cmake/gint/gintConfigVersion.cmake
-<prefix>/<libdir>/cmake/gint/gintCompilerContract.cmake
-<prefix>/<libdir>/cmake/gint/gintTargets.cmake
-<prefix>/<datadir>/gint/LICENSE
-```
-
-`<includedir>`、`<libdir>` 与 `<datadir>` 分别由 `GNUInstallDirs` 的
-`CMAKE_INSTALL_INCLUDEDIR`、`CMAKE_INSTALL_LIBDIR`、`CMAKE_INSTALL_DATADIR` 决定。`gint::gint` 和
-`gint::checked` 必须都是 `INTERFACE_LIBRARY`。
-
-机器检查由
-[`tests/cmake/stage_package.cmake`](../tests/cmake/stage_package.cmake)维护；修改安装
-规则时先更新该 contract，再同步本清单。
+`consumer.package.stage` 校验 [GNUInstallDirs 安装清单](../tests/cmake/package_install_layout.cmake)。
+安装只交付单头、CMake package 文件和许可证。`gint::gint` 与 `gint::checked`
+均为 `INTERFACE_LIBRARY`。[安装契约](../tests/cmake/stage_package.cmake) ·
+[消费项目](../tests/consumer/package)。
 
 ## Tag 与 GitHub Release
 
