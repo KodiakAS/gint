@@ -877,218 +877,443 @@ GINT_CONSTEXPR14 GINT_FORCE_INLINE void scalar_add_sub_loop(uint64_t * dst, cons
     }
 }
 
-#if GINT_ARCH_AARCH64 && GINT_ENABLE_AARCH64_LIMB_ASM
-#    define GINT_DETAIL_SCALAR_LOAD(lo, hi, offset) "ldp %" #lo ", %" #hi ", [%[src], #" #offset "]\n\t"
-#    define GINT_DETAIL_SCALAR_START(op) #op " %0, %0, %[rhs]\n\t"
-#    define GINT_DETAIL_SCALAR_NEXT(op, i) #op " %" #i ", %" #i ", xzr\n\t"
-#    define GINT_DETAIL_SCALAR_CHAIN(code, outputs) \
-        __asm__(code:outputs : [src] "r"(lhs), [rhs] "r"(rhs), "m"(*reinterpret_cast<const uint64_t(*)[L]>(lhs)) : "cc")
-#elif GINT_DETAIL_X86_64_GCC && !GINT_DETAIL_CLANG_FRONTEND && __GNUC__ >= 5
-#    define GINT_DETAIL_SCALAR_START(op, dst) "{" #op "q %[rhs], %" #dst "|" #op " %" #dst ", %[rhs]}\n\t"
-#    define GINT_DETAIL_SCALAR_NEXT(op, dst) "{" #op "q $0, %" #dst "|" #op " %" #dst ", 0}\n\t"
-#endif
-
 template <size_t L, bool Subtract>
 GINT_FORCE_INLINE void scalar_add_sub_runtime(uint64_t * dst, const uint64_t * lhs, uint64_t rhs) noexcept
 {
-#if GINT_ARCH_AARCH64 && GINT_ENABLE_AARCH64_LIMB_ASM
-    // Register outputs are early-clobber because LDP still needs the source
-    // pointer while the first results are being written.
-#    define GINT_DETAIL_SCALAR_OUTPUTS() "=&r"(dst[0]), "=&r"(dst[1]), "=&r"(dst[2]), "=&r"(dst[3])
-#    define GINT_DETAIL_SCALAR_ASM(first, next, last) \
-        GINT_DETAIL_SCALAR_CHAIN( \
-            GINT_DETAIL_SCALAR_LOAD(0, 1, 0) GINT_DETAIL_SCALAR_LOAD(2, 3, 16) GINT_DETAIL_SCALAR_START(first) \
-                GINT_DETAIL_SCALAR_NEXT(next, 1) GINT_DETAIL_SCALAR_NEXT(next, 2) GINT_DETAIL_SCALAR_NEXT(last, 3), \
-            GINT_DETAIL_SCALAR_OUTPUTS())
-    if (L == 4)
-    {
-        if (Subtract)
-            GINT_DETAIL_SCALAR_ASM(subs, sbcs, sbc);
-        else
-            GINT_DETAIL_SCALAR_ASM(adds, adcs, adc);
-        return;
-    }
-#    undef GINT_DETAIL_SCALAR_ASM
-#    undef GINT_DETAIL_SCALAR_OUTPUTS
-#    define GINT_DETAIL_SCALAR_OUTPUTS() \
-        "=&r"(dst[0]), "=&r"(dst[1]), "=&r"(dst[2]), "=&r"(dst[3]), "=&r"(dst[4]), "=&r"(dst[5]), "=&r"(dst[6]), "=&r"(dst[7])
-#    define GINT_DETAIL_SCALAR_ASM(first, next, last) \
-        GINT_DETAIL_SCALAR_CHAIN( \
-            GINT_DETAIL_SCALAR_LOAD(0, 1, 0) GINT_DETAIL_SCALAR_LOAD(2, 3, 16) GINT_DETAIL_SCALAR_LOAD(4, 5, 32) \
-                GINT_DETAIL_SCALAR_LOAD(6, 7, 48) GINT_DETAIL_SCALAR_START(first) GINT_DETAIL_SCALAR_NEXT(next, 1) \
-                    GINT_DETAIL_SCALAR_NEXT(next, 2) GINT_DETAIL_SCALAR_NEXT(next, 3) GINT_DETAIL_SCALAR_NEXT(next, 4) \
-                        GINT_DETAIL_SCALAR_NEXT(next, 5) GINT_DETAIL_SCALAR_NEXT(next, 6) GINT_DETAIL_SCALAR_NEXT(last, 7), \
-            GINT_DETAIL_SCALAR_OUTPUTS())
-    if (L == 8)
-    {
-        if (Subtract)
-            GINT_DETAIL_SCALAR_ASM(subs, sbcs, sbc);
-        else
-            GINT_DETAIL_SCALAR_ASM(adds, adcs, adc);
-        return;
-    }
-#    undef GINT_DETAIL_SCALAR_ASM
-#    undef GINT_DETAIL_SCALAR_OUTPUTS
-#    define GINT_DETAIL_SCALAR_OUTPUTS() \
-        "=&r"(dst[0]), "=&r"(dst[1]), "=&r"(dst[2]), "=&r"(dst[3]), "=&r"(dst[4]), "=&r"(dst[5]), "=&r"(dst[6]), "=&r"(dst[7]), \
-            "=&r"(dst[8]), "=&r"(dst[9]), "=&r"(dst[10]), "=&r"(dst[11]), "=&r"(dst[12]), "=&r"(dst[13]), "=&r"(dst[14]), "=&r"(dst[15])
-#    define GINT_DETAIL_SCALAR_ASM(first, next, last) \
-        GINT_DETAIL_SCALAR_CHAIN( \
-            GINT_DETAIL_SCALAR_LOAD(0, 1, 0) GINT_DETAIL_SCALAR_LOAD(2, 3, 16) GINT_DETAIL_SCALAR_LOAD(4, 5, 32) \
-                GINT_DETAIL_SCALAR_LOAD(6, 7, 48) GINT_DETAIL_SCALAR_LOAD(8, 9, 64) GINT_DETAIL_SCALAR_LOAD(10, 11, 80) \
-                    GINT_DETAIL_SCALAR_LOAD(12, 13, 96) GINT_DETAIL_SCALAR_LOAD(14, 15, 112) GINT_DETAIL_SCALAR_START(first) \
-                        GINT_DETAIL_SCALAR_NEXT(next, 1) GINT_DETAIL_SCALAR_NEXT(next, 2) GINT_DETAIL_SCALAR_NEXT(next, 3) \
-                            GINT_DETAIL_SCALAR_NEXT(next, 4) GINT_DETAIL_SCALAR_NEXT(next, 5) GINT_DETAIL_SCALAR_NEXT(next, 6) \
-                                GINT_DETAIL_SCALAR_NEXT(next, 7) GINT_DETAIL_SCALAR_NEXT(next, 8) GINT_DETAIL_SCALAR_NEXT(next, 9) \
-                                    GINT_DETAIL_SCALAR_NEXT(next, 10) GINT_DETAIL_SCALAR_NEXT(next, 11) GINT_DETAIL_SCALAR_NEXT(next, 12) \
-                                        GINT_DETAIL_SCALAR_NEXT(next, 13) GINT_DETAIL_SCALAR_NEXT(next, 14) \
-                                            GINT_DETAIL_SCALAR_NEXT(last, 15), \
-            GINT_DETAIL_SCALAR_OUTPUTS())
-    if (L == 16)
-    {
-        if (Subtract)
-            GINT_DETAIL_SCALAR_ASM(subs, sbcs, sbc);
-        else
-            GINT_DETAIL_SCALAR_ASM(adds, adcs, adc);
-        return;
-    }
-#    undef GINT_DETAIL_SCALAR_ASM
-#    undef GINT_DETAIL_SCALAR_OUTPUTS
-#elif GINT_DETAIL_X86_64_GCC && !GINT_DETAIL_CLANG_FRONTEND && __GNUC__ >= 5
-#    define GINT_DETAIL_SCALAR_ASM(first, next) \
-        __asm__(GINT_DETAIL_SCALAR_START(first, 0) GINT_DETAIL_SCALAR_NEXT(next, 1) GINT_DETAIL_SCALAR_NEXT(next, 2) \
-                    GINT_DETAIL_SCALAR_NEXT(next, 3) \
-                : "+&r"(word0), "+&r"(word1), "+&r"(word2), "+&r"(word3) \
-                : [rhs] "r"(rhs) \
-                : "cc")
-    if (L == 4)
-    {
-        uint64_t word0 = lhs[0];
-        uint64_t word1 = lhs[1];
-        uint64_t word2 = lhs[2];
-        uint64_t word3 = lhs[3];
-        if (Subtract)
-            GINT_DETAIL_SCALAR_ASM(sub, sbb);
-        else
-            GINT_DETAIL_SCALAR_ASM(add, adc);
-        dst[0] = word0;
-        dst[1] = word1;
-        dst[2] = word2;
-        dst[3] = word3;
-        return;
-    }
-#    undef GINT_DETAIL_SCALAR_ASM
-#    define GINT_DETAIL_SCALAR_ASM(first, next) \
-        __asm__(GINT_DETAIL_SCALAR_START(first, 0) GINT_DETAIL_SCALAR_NEXT(next, 1) GINT_DETAIL_SCALAR_NEXT(next, 2) \
-                    GINT_DETAIL_SCALAR_NEXT(next, 3) GINT_DETAIL_SCALAR_NEXT(next, 4) GINT_DETAIL_SCALAR_NEXT(next, 5) \
-                        GINT_DETAIL_SCALAR_NEXT(next, 6) GINT_DETAIL_SCALAR_NEXT(next, 7) \
-                : "+&r"(word0), "+&r"(word1), "+&r"(word2), "+&r"(word3), "+&r"(word4), "+&r"(word5), "+&r"(word6), "+&r"(word7) \
-                : [rhs] "r"(rhs) \
-                : "cc")
-    if (L == 8)
-    {
-        uint64_t word0 = lhs[0];
-        uint64_t word1 = lhs[1];
-        uint64_t word2 = lhs[2];
-        uint64_t word3 = lhs[3];
-        uint64_t word4 = lhs[4];
-        uint64_t word5 = lhs[5];
-        uint64_t word6 = lhs[6];
-        uint64_t word7 = lhs[7];
-        if (Subtract)
-            GINT_DETAIL_SCALAR_ASM(sub, sbb);
-        else
-            GINT_DETAIL_SCALAR_ASM(add, adc);
-        dst[0] = word0;
-        dst[1] = word1;
-        dst[2] = word2;
-        dst[3] = word3;
-        dst[4] = word4;
-        dst[5] = word5;
-        dst[6] = word6;
-        dst[7] = word7;
-        return;
-    }
-#    undef GINT_DETAIL_SCALAR_ASM
-#    define GINT_DETAIL_SCALAR_WORDS \
-        "+&r"(word0), "+&r"(word1), "+&r"(word2), "+&r"(word3), "+&r"(word4), "+&r"(word5), "+&r"(word6), "+&r"(word7)
-#    define GINT_DETAIL_SCALAR_TAIL(next) \
-        GINT_DETAIL_SCALAR_NEXT(next, 1) \
-        GINT_DETAIL_SCALAR_NEXT(next, 2) \
-        GINT_DETAIL_SCALAR_NEXT(next, 3) \
-        GINT_DETAIL_SCALAR_NEXT(next, 4) GINT_DETAIL_SCALAR_NEXT(next, 5) GINT_DETAIL_SCALAR_NEXT(next, 6) GINT_DETAIL_SCALAR_NEXT(next, 7)
-#    define GINT_DETAIL_SCALAR_LOW(first, next) \
-        __asm__(GINT_DETAIL_SCALAR_START(first, 0) GINT_DETAIL_SCALAR_TAIL(next) "setc %[carry]" \
-                : GINT_DETAIL_SCALAR_WORDS, [carry] "=q"(carry) \
-                : [rhs] "r"(rhs) \
-                : "cc")
-// Adding 255 to the saved 0 or 1 restores CF for both ADC and SBB.
-#    define GINT_DETAIL_SCALAR_HIGH(next) \
-        __asm__("{addb $-1, %[carry]|add %[carry], -1}\n\t" GINT_DETAIL_SCALAR_NEXT(next, 0) GINT_DETAIL_SCALAR_TAIL(next) \
-                : GINT_DETAIL_SCALAR_WORDS, [carry] "+&q"(carry) \
-                : \
-                : "cc")
-    if (L == 16)
-    {
-        // Split the chain to fit the results into general-purpose registers.
-        uint8_t carry;
-        uint64_t word0 = lhs[0];
-        uint64_t word1 = lhs[1];
-        uint64_t word2 = lhs[2];
-        uint64_t word3 = lhs[3];
-        uint64_t word4 = lhs[4];
-        uint64_t word5 = lhs[5];
-        uint64_t word6 = lhs[6];
-        uint64_t word7 = lhs[7];
-        if (Subtract)
-            GINT_DETAIL_SCALAR_LOW(sub, sbb);
-        else
-            GINT_DETAIL_SCALAR_LOW(add, adc);
-        dst[0] = word0;
-        dst[1] = word1;
-        dst[2] = word2;
-        dst[3] = word3;
-        dst[4] = word4;
-        dst[5] = word5;
-        dst[6] = word6;
-        dst[7] = word7;
-
-        word0 = lhs[8];
-        word1 = lhs[9];
-        word2 = lhs[10];
-        word3 = lhs[11];
-        word4 = lhs[12];
-        word5 = lhs[13];
-        word6 = lhs[14];
-        word7 = lhs[15];
-        if (Subtract)
-            GINT_DETAIL_SCALAR_HIGH(sbb);
-        else
-            GINT_DETAIL_SCALAR_HIGH(adc);
-        dst[8] = word0;
-        dst[9] = word1;
-        dst[10] = word2;
-        dst[11] = word3;
-        dst[12] = word4;
-        dst[13] = word5;
-        dst[14] = word6;
-        dst[15] = word7;
-        return;
-    }
-#    undef GINT_DETAIL_SCALAR_HIGH
-#    undef GINT_DETAIL_SCALAR_LOW
-#    undef GINT_DETAIL_SCALAR_TAIL
-#    undef GINT_DETAIL_SCALAR_WORDS
-#endif
     scalar_add_sub_loop<L, Subtract>(dst, lhs, rhs);
 }
 
 #if GINT_ARCH_AARCH64 && GINT_ENABLE_AARCH64_LIMB_ASM
-#    undef GINT_DETAIL_SCALAR_CHAIN
+// Early-clobber keeps LDP outputs separate from the source pointer and scalar input.
+
+template <>
+GINT_FORCE_INLINE void scalar_add_sub_runtime<4, false>(uint64_t * dst, const uint64_t * lhs, uint64_t rhs) noexcept
+{
+    __asm__("ldp  %0, %1, [%[src], #0]\n\t"
+            "ldp  %2, %3, [%[src], #16]\n\t"
+            "adds %0, %0, %[rhs]\n\t"
+            "adcs %1, %1, xzr\n\t"
+            "adcs %2, %2, xzr\n\t"
+            "adc  %3, %3, xzr\n\t"
+            : "=&r"(dst[0]), "=&r"(dst[1]), "=&r"(dst[2]), "=&r"(dst[3])
+            : [src] "r"(lhs), [rhs] "r"(rhs), "m"(*reinterpret_cast<const uint64_t(*)[4]>(lhs))
+            : "cc");
+}
+
+template <>
+GINT_FORCE_INLINE void scalar_add_sub_runtime<4, true>(uint64_t * dst, const uint64_t * lhs, uint64_t rhs) noexcept
+{
+    __asm__("ldp  %0, %1, [%[src], #0]\n\t"
+            "ldp  %2, %3, [%[src], #16]\n\t"
+            "subs %0, %0, %[rhs]\n\t"
+            "sbcs %1, %1, xzr\n\t"
+            "sbcs %2, %2, xzr\n\t"
+            "sbc  %3, %3, xzr\n\t"
+            : "=&r"(dst[0]), "=&r"(dst[1]), "=&r"(dst[2]), "=&r"(dst[3])
+            : [src] "r"(lhs), [rhs] "r"(rhs), "m"(*reinterpret_cast<const uint64_t(*)[4]>(lhs))
+            : "cc");
+}
+
+template <>
+GINT_FORCE_INLINE void scalar_add_sub_runtime<8, false>(uint64_t * dst, const uint64_t * lhs, uint64_t rhs) noexcept
+{
+    __asm__("ldp  %0, %1, [%[src], #0]\n\t"
+            "ldp  %2, %3, [%[src], #16]\n\t"
+            "ldp  %4, %5, [%[src], #32]\n\t"
+            "ldp  %6, %7, [%[src], #48]\n\t"
+            "adds %0, %0, %[rhs]\n\t"
+            "adcs %1, %1, xzr\n\t"
+            "adcs %2, %2, xzr\n\t"
+            "adcs %3, %3, xzr\n\t"
+            "adcs %4, %4, xzr\n\t"
+            "adcs %5, %5, xzr\n\t"
+            "adcs %6, %6, xzr\n\t"
+            "adc  %7, %7, xzr\n\t"
+            : "=&r"(dst[0]), "=&r"(dst[1]), "=&r"(dst[2]), "=&r"(dst[3]), "=&r"(dst[4]), "=&r"(dst[5]), "=&r"(dst[6]), "=&r"(dst[7])
+            : [src] "r"(lhs), [rhs] "r"(rhs), "m"(*reinterpret_cast<const uint64_t(*)[8]>(lhs))
+            : "cc");
+}
+
+template <>
+GINT_FORCE_INLINE void scalar_add_sub_runtime<8, true>(uint64_t * dst, const uint64_t * lhs, uint64_t rhs) noexcept
+{
+    __asm__("ldp  %0, %1, [%[src], #0]\n\t"
+            "ldp  %2, %3, [%[src], #16]\n\t"
+            "ldp  %4, %5, [%[src], #32]\n\t"
+            "ldp  %6, %7, [%[src], #48]\n\t"
+            "subs %0, %0, %[rhs]\n\t"
+            "sbcs %1, %1, xzr\n\t"
+            "sbcs %2, %2, xzr\n\t"
+            "sbcs %3, %3, xzr\n\t"
+            "sbcs %4, %4, xzr\n\t"
+            "sbcs %5, %5, xzr\n\t"
+            "sbcs %6, %6, xzr\n\t"
+            "sbc  %7, %7, xzr\n\t"
+            : "=&r"(dst[0]), "=&r"(dst[1]), "=&r"(dst[2]), "=&r"(dst[3]), "=&r"(dst[4]), "=&r"(dst[5]), "=&r"(dst[6]), "=&r"(dst[7])
+            : [src] "r"(lhs), [rhs] "r"(rhs), "m"(*reinterpret_cast<const uint64_t(*)[8]>(lhs))
+            : "cc");
+}
+
+template <>
+GINT_FORCE_INLINE void scalar_add_sub_runtime<16, false>(uint64_t * dst, const uint64_t * lhs, uint64_t rhs) noexcept
+{
+    __asm__("ldp  %0, %1, [%[src], #0]\n\t"
+            "ldp  %2, %3, [%[src], #16]\n\t"
+            "ldp  %4, %5, [%[src], #32]\n\t"
+            "ldp  %6, %7, [%[src], #48]\n\t"
+            "ldp  %8, %9, [%[src], #64]\n\t"
+            "ldp  %10, %11, [%[src], #80]\n\t"
+            "ldp  %12, %13, [%[src], #96]\n\t"
+            "ldp  %14, %15, [%[src], #112]\n\t"
+            "adds %0, %0, %[rhs]\n\t"
+            "adcs %1, %1, xzr\n\t"
+            "adcs %2, %2, xzr\n\t"
+            "adcs %3, %3, xzr\n\t"
+            "adcs %4, %4, xzr\n\t"
+            "adcs %5, %5, xzr\n\t"
+            "adcs %6, %6, xzr\n\t"
+            "adcs %7, %7, xzr\n\t"
+            "adcs %8, %8, xzr\n\t"
+            "adcs %9, %9, xzr\n\t"
+            "adcs %10, %10, xzr\n\t"
+            "adcs %11, %11, xzr\n\t"
+            "adcs %12, %12, xzr\n\t"
+            "adcs %13, %13, xzr\n\t"
+            "adcs %14, %14, xzr\n\t"
+            "adc  %15, %15, xzr\n\t"
+            : "=&r"(dst[0]),
+              "=&r"(dst[1]),
+              "=&r"(dst[2]),
+              "=&r"(dst[3]),
+              "=&r"(dst[4]),
+              "=&r"(dst[5]),
+              "=&r"(dst[6]),
+              "=&r"(dst[7]),
+              "=&r"(dst[8]),
+              "=&r"(dst[9]),
+              "=&r"(dst[10]),
+              "=&r"(dst[11]),
+              "=&r"(dst[12]),
+              "=&r"(dst[13]),
+              "=&r"(dst[14]),
+              "=&r"(dst[15])
+            : [src] "r"(lhs), [rhs] "r"(rhs), "m"(*reinterpret_cast<const uint64_t(*)[16]>(lhs))
+            : "cc");
+}
+
+template <>
+GINT_FORCE_INLINE void scalar_add_sub_runtime<16, true>(uint64_t * dst, const uint64_t * lhs, uint64_t rhs) noexcept
+{
+    __asm__("ldp  %0, %1, [%[src], #0]\n\t"
+            "ldp  %2, %3, [%[src], #16]\n\t"
+            "ldp  %4, %5, [%[src], #32]\n\t"
+            "ldp  %6, %7, [%[src], #48]\n\t"
+            "ldp  %8, %9, [%[src], #64]\n\t"
+            "ldp  %10, %11, [%[src], #80]\n\t"
+            "ldp  %12, %13, [%[src], #96]\n\t"
+            "ldp  %14, %15, [%[src], #112]\n\t"
+            "subs %0, %0, %[rhs]\n\t"
+            "sbcs %1, %1, xzr\n\t"
+            "sbcs %2, %2, xzr\n\t"
+            "sbcs %3, %3, xzr\n\t"
+            "sbcs %4, %4, xzr\n\t"
+            "sbcs %5, %5, xzr\n\t"
+            "sbcs %6, %6, xzr\n\t"
+            "sbcs %7, %7, xzr\n\t"
+            "sbcs %8, %8, xzr\n\t"
+            "sbcs %9, %9, xzr\n\t"
+            "sbcs %10, %10, xzr\n\t"
+            "sbcs %11, %11, xzr\n\t"
+            "sbcs %12, %12, xzr\n\t"
+            "sbcs %13, %13, xzr\n\t"
+            "sbcs %14, %14, xzr\n\t"
+            "sbc  %15, %15, xzr\n\t"
+            : "=&r"(dst[0]),
+              "=&r"(dst[1]),
+              "=&r"(dst[2]),
+              "=&r"(dst[3]),
+              "=&r"(dst[4]),
+              "=&r"(dst[5]),
+              "=&r"(dst[6]),
+              "=&r"(dst[7]),
+              "=&r"(dst[8]),
+              "=&r"(dst[9]),
+              "=&r"(dst[10]),
+              "=&r"(dst[11]),
+              "=&r"(dst[12]),
+              "=&r"(dst[13]),
+              "=&r"(dst[14]),
+              "=&r"(dst[15])
+            : [src] "r"(lhs), [rhs] "r"(rhs), "m"(*reinterpret_cast<const uint64_t(*)[16]>(lhs))
+            : "cc");
+}
+
+#elif GINT_DETAIL_X86_64_GCC && !GINT_DETAIL_CLANG_FRONTEND && __GNUC__ >= 5
+template <>
+GINT_FORCE_INLINE void scalar_add_sub_runtime<4, false>(uint64_t * dst, const uint64_t * lhs, uint64_t rhs) noexcept
+{
+    uint64_t word0 = lhs[0];
+    uint64_t word1 = lhs[1];
+    uint64_t word2 = lhs[2];
+    uint64_t word3 = lhs[3];
+    __asm__("{addq %[rhs], %0|add %0, %[rhs]}\n\t"
+            "{adcq $0, %1|adc %1, 0}\n\t"
+            "{adcq $0, %2|adc %2, 0}\n\t"
+            "{adcq $0, %3|adc %3, 0}\n\t"
+            : "+&r"(word0), "+&r"(word1), "+&r"(word2), "+&r"(word3)
+            : [rhs] "r"(rhs)
+            : "cc");
+    dst[0] = word0;
+    dst[1] = word1;
+    dst[2] = word2;
+    dst[3] = word3;
+}
+
+template <>
+GINT_FORCE_INLINE void scalar_add_sub_runtime<4, true>(uint64_t * dst, const uint64_t * lhs, uint64_t rhs) noexcept
+{
+    uint64_t word0 = lhs[0];
+    uint64_t word1 = lhs[1];
+    uint64_t word2 = lhs[2];
+    uint64_t word3 = lhs[3];
+    __asm__("{subq %[rhs], %0|sub %0, %[rhs]}\n\t"
+            "{sbbq $0, %1|sbb %1, 0}\n\t"
+            "{sbbq $0, %2|sbb %2, 0}\n\t"
+            "{sbbq $0, %3|sbb %3, 0}\n\t"
+            : "+&r"(word0), "+&r"(word1), "+&r"(word2), "+&r"(word3)
+            : [rhs] "r"(rhs)
+            : "cc");
+    dst[0] = word0;
+    dst[1] = word1;
+    dst[2] = word2;
+    dst[3] = word3;
+}
+
+template <>
+GINT_FORCE_INLINE void scalar_add_sub_runtime<8, false>(uint64_t * dst, const uint64_t * lhs, uint64_t rhs) noexcept
+{
+    uint64_t word0 = lhs[0];
+    uint64_t word1 = lhs[1];
+    uint64_t word2 = lhs[2];
+    uint64_t word3 = lhs[3];
+    uint64_t word4 = lhs[4];
+    uint64_t word5 = lhs[5];
+    uint64_t word6 = lhs[6];
+    uint64_t word7 = lhs[7];
+    __asm__("{addq %[rhs], %0|add %0, %[rhs]}\n\t"
+            "{adcq $0, %1|adc %1, 0}\n\t"
+            "{adcq $0, %2|adc %2, 0}\n\t"
+            "{adcq $0, %3|adc %3, 0}\n\t"
+            "{adcq $0, %4|adc %4, 0}\n\t"
+            "{adcq $0, %5|adc %5, 0}\n\t"
+            "{adcq $0, %6|adc %6, 0}\n\t"
+            "{adcq $0, %7|adc %7, 0}\n\t"
+            : "+&r"(word0), "+&r"(word1), "+&r"(word2), "+&r"(word3), "+&r"(word4), "+&r"(word5), "+&r"(word6), "+&r"(word7)
+            : [rhs] "r"(rhs)
+            : "cc");
+    dst[0] = word0;
+    dst[1] = word1;
+    dst[2] = word2;
+    dst[3] = word3;
+    dst[4] = word4;
+    dst[5] = word5;
+    dst[6] = word6;
+    dst[7] = word7;
+}
+
+template <>
+GINT_FORCE_INLINE void scalar_add_sub_runtime<8, true>(uint64_t * dst, const uint64_t * lhs, uint64_t rhs) noexcept
+{
+    uint64_t word0 = lhs[0];
+    uint64_t word1 = lhs[1];
+    uint64_t word2 = lhs[2];
+    uint64_t word3 = lhs[3];
+    uint64_t word4 = lhs[4];
+    uint64_t word5 = lhs[5];
+    uint64_t word6 = lhs[6];
+    uint64_t word7 = lhs[7];
+    __asm__("{subq %[rhs], %0|sub %0, %[rhs]}\n\t"
+            "{sbbq $0, %1|sbb %1, 0}\n\t"
+            "{sbbq $0, %2|sbb %2, 0}\n\t"
+            "{sbbq $0, %3|sbb %3, 0}\n\t"
+            "{sbbq $0, %4|sbb %4, 0}\n\t"
+            "{sbbq $0, %5|sbb %5, 0}\n\t"
+            "{sbbq $0, %6|sbb %6, 0}\n\t"
+            "{sbbq $0, %7|sbb %7, 0}\n\t"
+            : "+&r"(word0), "+&r"(word1), "+&r"(word2), "+&r"(word3), "+&r"(word4), "+&r"(word5), "+&r"(word6), "+&r"(word7)
+            : [rhs] "r"(rhs)
+            : "cc");
+    dst[0] = word0;
+    dst[1] = word1;
+    dst[2] = word2;
+    dst[3] = word3;
+    dst[4] = word4;
+    dst[5] = word5;
+    dst[6] = word6;
+    dst[7] = word7;
+}
+
+// Split into two eight-limb chains to fit in GPRs. SETC saves CF as 0 or 1.
+// Adding 255 with ADDB restores CF for the second ADC or SBB chain.
+
+template <>
+GINT_FORCE_INLINE void scalar_add_sub_runtime<16, false>(uint64_t * dst, const uint64_t * lhs, uint64_t rhs) noexcept
+{
+    uint8_t carry;
+    uint64_t word0 = lhs[0];
+    uint64_t word1 = lhs[1];
+    uint64_t word2 = lhs[2];
+    uint64_t word3 = lhs[3];
+    uint64_t word4 = lhs[4];
+    uint64_t word5 = lhs[5];
+    uint64_t word6 = lhs[6];
+    uint64_t word7 = lhs[7];
+    __asm__("{addq %[rhs], %0|add %0, %[rhs]}\n\t"
+            "{adcq $0, %1|adc %1, 0}\n\t"
+            "{adcq $0, %2|adc %2, 0}\n\t"
+            "{adcq $0, %3|adc %3, 0}\n\t"
+            "{adcq $0, %4|adc %4, 0}\n\t"
+            "{adcq $0, %5|adc %5, 0}\n\t"
+            "{adcq $0, %6|adc %6, 0}\n\t"
+            "{adcq $0, %7|adc %7, 0}\n\t"
+            "setc %[carry]"
+            : "+&r"(word0),
+              "+&r"(word1),
+              "+&r"(word2),
+              "+&r"(word3),
+              "+&r"(word4),
+              "+&r"(word5),
+              "+&r"(word6),
+              "+&r"(word7),
+              [carry] "=q"(carry)
+            : [rhs] "r"(rhs)
+            : "cc");
+    dst[0] = word0;
+    dst[1] = word1;
+    dst[2] = word2;
+    dst[3] = word3;
+    dst[4] = word4;
+    dst[5] = word5;
+    dst[6] = word6;
+    dst[7] = word7;
+
+    word0 = lhs[8];
+    word1 = lhs[9];
+    word2 = lhs[10];
+    word3 = lhs[11];
+    word4 = lhs[12];
+    word5 = lhs[13];
+    word6 = lhs[14];
+    word7 = lhs[15];
+    __asm__("{addb $-1, %[carry]|add %[carry], -1}\n\t"
+            "{adcq $0, %0|adc %0, 0}\n\t"
+            "{adcq $0, %1|adc %1, 0}\n\t"
+            "{adcq $0, %2|adc %2, 0}\n\t"
+            "{adcq $0, %3|adc %3, 0}\n\t"
+            "{adcq $0, %4|adc %4, 0}\n\t"
+            "{adcq $0, %5|adc %5, 0}\n\t"
+            "{adcq $0, %6|adc %6, 0}\n\t"
+            "{adcq $0, %7|adc %7, 0}\n\t"
+            : "+&r"(word0),
+              "+&r"(word1),
+              "+&r"(word2),
+              "+&r"(word3),
+              "+&r"(word4),
+              "+&r"(word5),
+              "+&r"(word6),
+              "+&r"(word7),
+              [carry] "+&q"(carry)
+            :
+            : "cc");
+    dst[8] = word0;
+    dst[9] = word1;
+    dst[10] = word2;
+    dst[11] = word3;
+    dst[12] = word4;
+    dst[13] = word5;
+    dst[14] = word6;
+    dst[15] = word7;
+}
+
+template <>
+GINT_FORCE_INLINE void scalar_add_sub_runtime<16, true>(uint64_t * dst, const uint64_t * lhs, uint64_t rhs) noexcept
+{
+    uint8_t carry;
+    uint64_t word0 = lhs[0];
+    uint64_t word1 = lhs[1];
+    uint64_t word2 = lhs[2];
+    uint64_t word3 = lhs[3];
+    uint64_t word4 = lhs[4];
+    uint64_t word5 = lhs[5];
+    uint64_t word6 = lhs[6];
+    uint64_t word7 = lhs[7];
+    __asm__("{subq %[rhs], %0|sub %0, %[rhs]}\n\t"
+            "{sbbq $0, %1|sbb %1, 0}\n\t"
+            "{sbbq $0, %2|sbb %2, 0}\n\t"
+            "{sbbq $0, %3|sbb %3, 0}\n\t"
+            "{sbbq $0, %4|sbb %4, 0}\n\t"
+            "{sbbq $0, %5|sbb %5, 0}\n\t"
+            "{sbbq $0, %6|sbb %6, 0}\n\t"
+            "{sbbq $0, %7|sbb %7, 0}\n\t"
+            "setc %[carry]"
+            : "+&r"(word0),
+              "+&r"(word1),
+              "+&r"(word2),
+              "+&r"(word3),
+              "+&r"(word4),
+              "+&r"(word5),
+              "+&r"(word6),
+              "+&r"(word7),
+              [carry] "=q"(carry)
+            : [rhs] "r"(rhs)
+            : "cc");
+    dst[0] = word0;
+    dst[1] = word1;
+    dst[2] = word2;
+    dst[3] = word3;
+    dst[4] = word4;
+    dst[5] = word5;
+    dst[6] = word6;
+    dst[7] = word7;
+
+    word0 = lhs[8];
+    word1 = lhs[9];
+    word2 = lhs[10];
+    word3 = lhs[11];
+    word4 = lhs[12];
+    word5 = lhs[13];
+    word6 = lhs[14];
+    word7 = lhs[15];
+    __asm__("{addb $-1, %[carry]|add %[carry], -1}\n\t"
+            "{sbbq $0, %0|sbb %0, 0}\n\t"
+            "{sbbq $0, %1|sbb %1, 0}\n\t"
+            "{sbbq $0, %2|sbb %2, 0}\n\t"
+            "{sbbq $0, %3|sbb %3, 0}\n\t"
+            "{sbbq $0, %4|sbb %4, 0}\n\t"
+            "{sbbq $0, %5|sbb %5, 0}\n\t"
+            "{sbbq $0, %6|sbb %6, 0}\n\t"
+            "{sbbq $0, %7|sbb %7, 0}\n\t"
+            : "+&r"(word0),
+              "+&r"(word1),
+              "+&r"(word2),
+              "+&r"(word3),
+              "+&r"(word4),
+              "+&r"(word5),
+              "+&r"(word6),
+              "+&r"(word7),
+              [carry] "+&q"(carry)
+            :
+            : "cc");
+    dst[8] = word0;
+    dst[9] = word1;
+    dst[10] = word2;
+    dst[11] = word3;
+    dst[12] = word4;
+    dst[13] = word5;
+    dst[14] = word6;
+    dst[15] = word7;
+}
 #endif
-#undef GINT_DETAIL_SCALAR_LOAD
-#undef GINT_DETAIL_SCALAR_START
-#undef GINT_DETAIL_SCALAR_NEXT
 
 template <size_t L>
 constexpr bool use_limb_sub_for_small_rhs() noexcept
