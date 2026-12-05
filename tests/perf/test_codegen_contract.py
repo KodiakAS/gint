@@ -15,6 +15,52 @@ CODEGEN = importlib.util.module_from_spec(SPEC)
 SPEC.loader.exec_module(CODEGEN)
 
 
+class StackStoreContractTest(unittest.TestCase):
+    def test_reports_full_width_direct_stack_stores(self):
+        fixtures = (
+            ("x86_64", "x86_64-linux-gnu", """
+gint_perf_add_u64_256_value:
+    pushq %rbp
+    movq %rsp, %rbp
+    vmovdqu %xmm0, -32(%rbp)
+    movups %xmm1, -16(%rbp)
+    movups -16(%rbp), %xmm2
+    movups %xmm0, (%rdi)
+    popq %rbp
+    retq
+"""),
+            ("aarch64", "arm64-apple-darwin", """
+_gint_perf_add_u64_256_value:
+    add x29, sp, #32
+    stp q0, q1, [x29, #-32]
+    ldp q0, q1, [sp]
+    stp q0, q1, [x8]
+    ret
+"""),
+        )
+        probe = "gint_perf_add_u64_256_value"
+        for architecture, triple, assembly in fixtures:
+            with self.subTest(architecture=architecture):
+                functions = CODEGEN.parse_assembly(assembly, target=triple)
+                contract = {"functions": {probe: {
+                    "max_instructions": {architecture: 12}, "max_stack_store_bytes": 31}}}
+                results, violations = CODEGEN.evaluate_contract(functions, contract, architecture, target=triple)
+                self.assertEqual(results[probe]["stack_store_bytes"], 32)
+                self.assertEqual(violations, [probe + ": 32 stack store bytes exceeds budget 31"])
+
+    def test_allows_a_partial_spill_and_an_unrelated_x86_base_register(self):
+        assembly = """
+gint_perf_add_u64_256_value:
+    movq %rcx, -8(%rsp)
+    vmovdqu %ymm2, 16(%rbp)
+    movq -8(%rsp), %rdx
+    retq
+"""
+        functions = CODEGEN.parse_assembly(assembly, target="x86_64-linux-gnu")
+        probe = functions["gint_perf_add_u64_256_value"]
+        self.assertEqual(CODEGEN.stack_store_bytes(probe["instructions"], "x86_64"), 8)
+
+
 class ParseAssemblyTest(unittest.TestCase):
     def test_parses_gnu_and_apple_function_labels(self):
         assembly = """

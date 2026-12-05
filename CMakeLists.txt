@@ -1,6 +1,22 @@
 cmake_minimum_required(VERSION 3.13)
+
+# The public version macros also serve consumers that never run CMake.
+set(gint_version_header "${CMAKE_CURRENT_SOURCE_DIR}/src/gint/prelude.hpp")
+set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS "${gint_version_header}")
+set(gint_version_parts "")
+foreach(part IN ITEMS MAJOR MINOR PATCH)
+    file(STRINGS "${gint_version_header}" definition REGEX "^#define GINT_VERSION_${part} (0|[1-9][0-9]*)$")
+    list(LENGTH definition count)
+    if(NOT count EQUAL 1)
+        message(FATAL_ERROR "Expected one decimal GINT_VERSION_${part} in ${gint_version_header}")
+    endif()
+    string(REGEX REPLACE "^.* " "" value "${definition}")
+    list(APPEND gint_version_parts "${value}")
+endforeach()
+string(REPLACE ";" "." gint_version "${gint_version_parts}")
+
 project(gint
-    VERSION 0.9.0
+    VERSION "${gint_version}"
     DESCRIPTION "Fixed-width, strict-semantics, header-only wide integers for C++11"
     HOMEPAGE_URL "https://github.com/KodiakAS/gint"
     LANGUAGES CXX
@@ -291,6 +307,12 @@ if(GINT_BUILD_TESTS)
     add_gint_consumer_test(gint_consumer_odr_cxx11 "${GINT_ODR_STATIC_SOURCES}" 11)
     add_gint_consumer_test(gint_consumer_odr_cxx14 "${GINT_ODR_STATIC_SOURCES}" 14)
     add_gint_consumer_test(gint_consumer_header_contract tests/consumer/header_contract.cpp 11)
+    set(gint_expected_version_macros
+        GINT_EXPECT_VERSION_MAJOR=${PROJECT_VERSION_MAJOR}
+        GINT_EXPECT_VERSION_MINOR=${PROJECT_VERSION_MINOR}
+        GINT_EXPECT_VERSION_PATCH=${PROJECT_VERSION_PATCH}
+    )
+    target_compile_definitions(gint_consumer_header_contract PRIVATE ${gint_expected_version_macros})
 
     # Use the configured compiler target, including toolchain and architecture flags.
     # The object build exercises the assembler, where Intel operand-size errors surface.
@@ -309,7 +331,9 @@ int main() { return 0; }
             CXX_EXTENSIONS NO
         )
         target_link_libraries(gint_consumer_header_contract_intel PRIVATE gint::gint)
-        target_compile_definitions(gint_consumer_header_contract_intel PRIVATE GINT_TEST_INTEL_ASM)
+        target_compile_definitions(
+            gint_consumer_header_contract_intel PRIVATE GINT_TEST_INTEL_ASM ${gint_expected_version_macros}
+        )
         target_compile_options(gint_consumer_header_contract_intel PRIVATE -O3 -Wall -Wextra -Werror -masm=intel)
     endif()
 
@@ -370,6 +394,9 @@ int main() { return 0; }
             -DGINT_SOURCE_DIR=${CMAKE_CURRENT_SOURCE_DIR}
             -DGINT_BINARY_DIR=${CMAKE_CURRENT_BINARY_DIR}
             "-DGINT_CXX_COMPILER_ARG1=${CMAKE_CXX_COMPILER_ARG1}"
+            -DGINT_EXPECT_VERSION_MAJOR=${PROJECT_VERSION_MAJOR}
+            -DGINT_EXPECT_VERSION_MINOR=${PROJECT_VERSION_MINOR}
+            -DGINT_EXPECT_VERSION_PATCH=${PROJECT_VERSION_PATCH}
             -P ${CMAKE_CURRENT_SOURCE_DIR}/tests/cmake/check_header_contract.cmake
     )
     add_test(NAME consumer.cmake_compiler_contract

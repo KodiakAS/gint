@@ -13,8 +13,8 @@ runs/<scope>/env/    # 可 source 的 compiler env
 runs/<scope>/...     # 当前任务的构建与结果
 ```
 
-scope 只用于隔离产物，不表示机器位置。同一 scope 切换编译器时仍必须使用独立
-build 目录，避免复用旧 CMake cache。
+`make` 验证目标会检查 CMake cache 的宿主和编译器。切换工具链时使用新的构建目录，
+例如 `make test CXX=clang++ TEST_BUILD_DIR=runs/local/clang-build`。
 
 ## 初始化当前环境
 
@@ -62,9 +62,10 @@ benchmark 目标和采样参数见[基准测试](BENCHMARKS.md)。
 
 ## consumer 子构建的配置边界
 
-- **会传递的配置**：consumer/package 测试保留选定的 C++ 编译器、工具链、平台/sysroot 设置、通用及配置专用的编译/链接 flags，以及生成器与活动配置（多配置生成器需使用 `ctest -C <配置>`）。自定义工具链输入按 CMake 的 `CMAKE_TRY_COMPILE_PLATFORM_VARIABLES` 声明传递（含空值、布尔值和列表），工具链文件须能在不同源码/构建目录间复用。
-- **隔离与暂存方式**：子构建独立配置，保持 C++11 consumer 和隔离安装前缀。package 与版本测试共用一个 CTest fixture：fixture 在私有构建目录生成安装规则、通过 `DESTDIR` 暂存安装树并校验清单，各 consumer 在独立构建目录中读取同一份暂存安装；配置绝对安装目录时，先校验导出路径，再从暂存目录编译 consumer。
-- **不传递的内容**：仅传递上述配置，不复制整个父 cache、项目选项、查找结果、目标属性或任意环境变量；平台范围遵循[支持策略](SUPPORT.md)。
+自定义工具链通过 `CMAKE_TRY_COMPILE_PLATFORM_VARIABLES` 声明需传递的变量。
+工具链文件须能在不同源码与构建目录间复用。多配置生成器使用 `ctest -C <配置>`。
+[工具链传递检查](../tests/cmake/check_consumer_toolchain.cmake) ·
+[安装暂存契约](../tests/cmake/stage_package.cmake)。
 
 ## Linux/GCC 开发镜像
 
@@ -89,34 +90,9 @@ differential。它不构建 C++17 benchmark，不承担 sanitizer、现代 codeg
 性能结论；这些证据由现代工具链环境提供。默认输出在 `runs/gcc48/`，可调参数以
 [`scripts/run-gcc48-validation.sh`](../scripts/run-gcc48-validation.sh)为准。
 
-## GCC 6.3 CI 环境
+## CI 工具链与覆盖范围
 
-`gcc-6-3` 在 Ubuntu 24.04 宿主机准备固定版本的 CMake 3.13.5、独立 Python 3.11.12、
-fmt 9.1.0 和 GoogleTest 1.10.0。固定 digest 的 GCC 6.3.0 x86_64 容器离线构建
-静态依赖，并用默认 libstdc++ ABI 运行 C++11 Debug、Release/O3 和 consumer/package
-测试。单独的 Debug 构建运行 ASan/UBSan 测试，关闭 LeakSanitizer。
-依赖版本和校验值见 [CI workflow](../.github/workflows/ci.yml)。
-
-## CI coverage 工具链
-
-coverage lane 固定 Ubuntu 24.04，显式使用 GCC/G++ 13 与配套 `gcov-13`，
-并在生成报告前校验编译器与 gcov 版本一致。lcov 使用该发行版的软件包；
-不随 `ubuntu-latest` 的发行版迁移改变 coverage 工具组合。
-
-coverage 继续执行完整测试、生成和上传覆盖率报告，不以忽略新增错误类型
-或跳过报告生成掩盖工具链不兼容。实际命令见
-[CI workflow](../.github/workflows/ci.yml)。
-
-## CI 稳定工具链
-
-常规 Linux x86_64/AArch64 lanes 使用 Ubuntu 24.04 与显式 GCC 13 / Clang 18；
-Clang sanitizer、libFuzzer runtime 和 symbolizer 同属 LLVM 18，格式检查使用
-clang-format 18。macOS arm64 lanes 固定 macOS 26 与 Xcode 26.6，通过
-`DEVELOPER_DIR` 选择并验证 Xcode，不依赖 runner 默认版本。
-
-GCC 4.8.5、GCC 8.5 开发镜像与 CMake 3.13 的独立兼容性门禁保持不变。
-固定的是 runner 系列与工具链主版本（Xcode 固定到具体版本），允许同系列的
-修复更新；不是冻结整张托管镜像。升级主版本作为显式变更，通过完整相关门禁
-后再更新选择，不以自动追新代替兼容性验证。具体包名和选择以
+CI 固定 runner 系列和工具链版本，升级时按受影响门禁验证。稳定与 legacy 工具链、
+coverage 配对、sanitizer、fuzz 和 codegen 的机器配置分别见
 [CI](../.github/workflows/ci.yml)、[fuzz](../.github/workflows/fuzz.yml)和
-[performance](../.github/workflows/performance.yml)为准。
+[performance](../.github/workflows/performance.yml)。长期承诺见[支持策略](SUPPORT.md)。

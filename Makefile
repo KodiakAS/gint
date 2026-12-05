@@ -19,7 +19,7 @@ GCOVR ?= $(if $(GCOVR_BIN),$(GCOVR_BIN),python3 -m gcovr)
 LLVM_COV ?= $(shell xcrun -f llvm-cov 2>/dev/null || command -v llvm-cov 2>/dev/null)
 PYTHON ?= python3
 
-.PHONY: amalgamate amalgamate-check internal-headers-check test bench bench-full bench-compare bench-compare-full coverage coverage-gcovr coverage-lcov clean clean-coverage image
+.PHONY: docs-check amalgamate amalgamate-check internal-headers-check test bench bench-full bench-compare bench-compare-full coverage coverage-gcovr coverage-lcov clean clean-coverage image
 
 # Regenerate or verify the committed single-header distribution. Ordinary
 # consumers never need Python because include/gint/gint.h is kept in Git.
@@ -29,18 +29,27 @@ amalgamate:
 amalgamate-check:
 	$(PYTHON) scripts/generate-amalgamation.py --check
 
+docs-check:
+	$(PYTHON) -B scripts/check-repository-docs.py
+
+# CMake chooses its default compiler when CXX is only GNU Make's built-in value.
+VALIDATION_CXX = $(if $(filter default,$(origin CXX)),,$(CXX))
+configure_validation = CXX="$(VALIDATION_CXX)" $(PYTHON) -B scripts/configure-validation-build.py "$(CMAKE)"
+
+.PHONY: configure-test configure-bench configure-coverage
+
 internal-headers-check:
-	CXX="$(CXX)" $(CMAKE) -S . -B "$(INTERNAL_HEADERS_BUILD_DIR)" -DGINT_BUILD_TESTS=OFF -DGINT_BUILD_BENCHMARKS=OFF
+	$(configure_validation) "$(INTERNAL_HEADERS_BUILD_DIR)" -DGINT_BUILD_TESTS=OFF -DGINT_BUILD_BENCHMARKS=OFF
 	$(CMAKE) --build "$(INTERNAL_HEADERS_BUILD_DIR)" --target gint-internal-headers-check --parallel $(JOBS)
 
-$(TEST_BUILD_DIR)/Makefile:
-	cmake -S . -B $(TEST_BUILD_DIR) -DGINT_BUILD_TESTS=ON -DGINT_BUILD_BENCHMARKS=OFF
+configure-test:
+	$(configure_validation) "$(TEST_BUILD_DIR)" -DGINT_BUILD_TESTS=ON -DGINT_BUILD_BENCHMARKS=OFF
 
-$(BENCH_BUILD_DIR)/Makefile:
-	cmake -S . -B $(BENCH_BUILD_DIR) -DGINT_BUILD_TESTS=OFF -DGINT_BUILD_BENCHMARKS=ON
+configure-bench:
+	$(configure_validation) "$(BENCH_BUILD_DIR)" -DGINT_BUILD_TESTS=OFF -DGINT_BUILD_BENCHMARKS=ON
 
-$(COVERAGE_DIR)/Makefile:
-	cmake -S . -B $(COVERAGE_DIR) -DENABLE_COVERAGE=ON -DGINT_BUILD_TESTS=ON -DGINT_BUILD_BENCHMARKS=OFF
+configure-coverage:
+	$(configure_validation) "$(COVERAGE_DIR)" -DENABLE_COVERAGE=ON -DGINT_BUILD_TESTS=ON -DGINT_BUILD_BENCHMARKS=OFF
 
 LCOV_IGNORE_ERRORS ?= $(shell \
 	if lcov --version 2>/dev/null | grep -q 'LCOV version 2'; then \
@@ -50,34 +59,34 @@ LCOV_IGNORE_ERRORS ?= $(shell \
 	fi)
 
 # Build and run unit tests
-test: $(TEST_BUILD_DIR)/Makefile
-	cmake --build $(TEST_BUILD_DIR) --parallel $(JOBS)
-	cd $(TEST_BUILD_DIR) && ctest --output-on-failure
+test: configure-test
+	$(CMAKE) --build "$(TEST_BUILD_DIR)" --parallel $(JOBS)
+	cd "$(TEST_BUILD_DIR)" && ctest --output-on-failure
 
 # Build and run benchmarks
 BENCH_ARGS ?=
 BENCH_BITS ?= 256
 
-bench: $(BENCH_BUILD_DIR)/Makefile
-	cmake --build $(BENCH_BUILD_DIR) --target perf_benchmark_int$(BENCH_BITS) --parallel $(JOBS)
-	$(BENCH_BUILD_DIR)/perf_benchmark_int$(BENCH_BITS) $(BENCH_ARGS)
+bench: configure-bench
+	$(CMAKE) --build "$(BENCH_BUILD_DIR)" --target perf_benchmark_int$(BENCH_BITS) --parallel $(JOBS)
+	"$(BENCH_BUILD_DIR)/perf_benchmark_int$(BENCH_BITS)" $(BENCH_ARGS)
 
 # Build and run the full gint-only benchmark matrix
-bench-full: $(BENCH_BUILD_DIR)/Makefile
-	cmake --build $(BENCH_BUILD_DIR) --target perf_benchmark_int$(BENCH_BITS) --parallel $(JOBS)
+bench-full: configure-bench
+	$(CMAKE) --build "$(BENCH_BUILD_DIR)" --target perf_benchmark_int$(BENCH_BITS) --parallel $(JOBS)
 	@echo "[full] Running gint-only full matrix ..."
-	$(BENCH_BUILD_DIR)/perf_benchmark_int$(BENCH_BITS) --gint_full $(BENCH_ARGS)
+	"$(BENCH_BUILD_DIR)/perf_benchmark_int$(BENCH_BITS)" --gint_full $(BENCH_ARGS)
 
 # Build and run only the comparison benchmark
-bench-compare: $(BENCH_BUILD_DIR)/Makefile
-	cmake --build $(BENCH_BUILD_DIR) --target perf_compare_int$(BENCH_BITS) --parallel $(JOBS)
-	$(BENCH_BUILD_DIR)/perf_compare_int$(BENCH_BITS) $(BENCH_ARGS)
+bench-compare: configure-bench
+	$(CMAKE) --build "$(BENCH_BUILD_DIR)" --target perf_compare_int$(BENCH_BITS) --parallel $(JOBS)
+	"$(BENCH_BUILD_DIR)/perf_compare_int$(BENCH_BITS)" $(BENCH_ARGS)
 
 # Build and run the full comparison benchmark matrix
-bench-compare-full: $(BENCH_BUILD_DIR)/Makefile
-	cmake --build $(BENCH_BUILD_DIR) --target perf_compare_int$(BENCH_BITS) --parallel $(JOBS)
+bench-compare-full: configure-bench
+	$(CMAKE) --build "$(BENCH_BUILD_DIR)" --target perf_compare_int$(BENCH_BITS) --parallel $(JOBS)
 	@echo "[full] Running comparison full matrix ..."
-	$(BENCH_BUILD_DIR)/perf_compare_int$(BENCH_BITS) --gint_full $(BENCH_ARGS)
+	"$(BENCH_BUILD_DIR)/perf_compare_int$(BENCH_BITS)" --gint_full $(BENCH_ARGS)
 
 # Build, test and generate coverage report (clean first to avoid stale data)
 coverage:
@@ -91,11 +100,11 @@ coverage-gcovr:
 	@echo "[coverage] Cleaning previous coverage build..."
 	$(MAKE) clean-coverage
 	@echo "[coverage] Configuring coverage build..."
-	$(MAKE) $(COVERAGE_DIR)/Makefile
+	$(MAKE) configure-coverage
 	@echo "[coverage] Building tests with coverage flags..."
-	cmake --build $(COVERAGE_DIR) --config Debug --parallel $(JOBS)
+	$(CMAKE) --build "$(COVERAGE_DIR)" --config Debug --parallel $(JOBS)
 	@echo "[coverage] Running unit tests..."
-	cd $(COVERAGE_DIR) && ctest --output-on-failure
+	cd "$(COVERAGE_DIR)" && ctest --output-on-failure
 	@# Verify gcovr is available (either binary or python module)
 	@$(GCOVR) --version >/dev/null 2>&1 || { \
 		printf "\nERROR: gcovr not found. Install with one of:\n  pipx install gcovr\n  pip3 install --user gcovr\n  brew install gcovr\n\n"; \
@@ -117,9 +126,9 @@ coverage-gcovr:
 	@echo "[coverage] HTML report: $(COVERAGE_DIR)/coverage.html"
 
 # lcov-based coverage
-coverage-lcov: $(COVERAGE_DIR)/Makefile
-	cmake --build $(COVERAGE_DIR) --config Debug --parallel $(JOBS)
-	cd $(COVERAGE_DIR) && ctest --output-on-failure
+coverage-lcov: configure-coverage
+	$(CMAKE) --build "$(COVERAGE_DIR)" --config Debug --parallel $(JOBS)
+	cd "$(COVERAGE_DIR)" && ctest --output-on-failure
 	lcov --capture --directory $(COVERAGE_DIR) --output-file $(COVERAGE_DIR)/coverage.info $(LCOV_IGNORE_ERRORS)
 	lcov --remove $(COVERAGE_DIR)/coverage.info '/usr/*' '/opt/homebrew/*' '*/tests/*' --output-file $(COVERAGE_DIR)/coverage.info $(LCOV_IGNORE_ERRORS)
 	lcov --list $(COVERAGE_DIR)/coverage.info $(LCOV_IGNORE_ERRORS)

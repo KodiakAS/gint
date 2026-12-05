@@ -114,7 +114,8 @@ cycles、instructions 和汇编解释，不能只报告一次百分比。
 
 ### 单项回退与布局诊断
 
-用[比较脚本](../scripts/compare_benchmarks.py)读取两份原始 JSON 的逐次样本（每次对比固定同一 suite、位宽和环境）。两端 sidecar 需记录 `commit`、`suite`、`bits`（整数）、`host`、`cpu`、`virtualization`、`os`、`arch`、`compiler`、`flags`、`harness`、`filter` 和 `sampling`（`flags` 和 `sampling` 可为字符串、数组或对象）；除 `commit` 外其余字段须一致。
+用[比较脚本](../scripts/compare_benchmarks.py)逐用例比较原始 JSON。
+每次固定同一 suite、位宽和环境。元数据字段、覆盖和采样口径由脚本校验。
 
 ```sh
 python3 -B scripts/compare_benchmarks.py \
@@ -145,8 +146,8 @@ bash scripts/check-codegen-contract.sh c++ runs/local/codegen-contract
 [`tests/perf/codegen_contract.cpp`](../tests/perf/codegen_contract.cpp)。本文不复制
 指令预算，避免门禁参数与说明漂移。
 
-256/512/1024 位的三种标量加减入口各有赋值与按值返回探针，两类探针均限制
-调用和回边。审查汇编时另检查标量结果是否通过栈做整对象中转。
+标量加减探针检查调用、回边和直接栈写入量。直接栈写入量的预算小于一个结果对象，
+用于捕获常见的整对象栈中转，同时允许少量寄存器溢出。
 
 contract 失败后应先检查生成汇编，并在同编译器上运行受影响用例的前后采样。
 只有确认新代码形态合理且没有不可接受退化后，才能调整预算。
