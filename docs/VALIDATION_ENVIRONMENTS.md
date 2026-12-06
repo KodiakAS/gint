@@ -59,6 +59,10 @@ benchmark 目标和采样参数见[基准测试](BENCHMARKS.md)。
 - **GoogleTest 来源差异**：Ubuntu/Debian 上，bootstrap 默认安装发行版 `libgtest-dev`；常规 CI 的 C++11 测试则用所选编译器构建固定的 GoogleTest 1.12.1；legacy 镜像使用 1.10.0。
 - **本地指定版本**：可在上述 `cmake` 配置命令中添加 `-DGTest_DIR=<prefix>/lib/cmake/GTest`，指向已安装的兼容版本。
 - **可选 C++17 用例**：启用 `GINT_BUILD_TESTS_CXX17` 后，可用 `ctest -R '^cxx17\.'` 单独运行。
+  同一 CI 任务还用 C++14 和固定的 fmt 11.0.0 头文件独立构建并运行 formatter 测试，弃用警告视为错误。
+- **除零策略**：所有编译器都运行默认 unchecked 测试。Clang 和 AppleClang 另跑强制 GCC 路径的同组测试，GCC 默认已启用该路径。
+- **Sanitizer**：Clang 和 GCC 6.3 的独立任务只构建 `gint_sanitized_tests`，用
+  `ctest -L '^gint_sanitized$'` 运行插桩用例。未插桩的 consumer、package 与生成器检查由主测试执行。
 
 ## consumer 子构建的配置边界
 
@@ -103,8 +107,8 @@ coverage lane 固定 Ubuntu 24.04，显式使用 GCC/G++ 13 与配套 `gcov-13`�
 并在生成报告前校验编译器与 gcov 版本一致。lcov 使用该发行版的软件包；
 不随 `ubuntu-latest` 的发行版迁移改变 coverage 工具组合。
 
-coverage 继续执行完整测试、生成和上传覆盖率报告，不以忽略新增错误类型
-或跳过报告生成掩盖工具链不兼容。实际命令见
+coverage 执行完整的 Debug 测试，要求报告中公共头 `include/gint/gint.h` 至少有一行实际执行，再上传报告。
+不以忽略新增错误类型或跳过报告生成掩盖工具链不兼容。实际命令见
 [CI workflow](../.github/workflows/ci.yml)。
 
 ## CI 稳定工具链

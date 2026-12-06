@@ -29,6 +29,12 @@ public:
         return value;
     }
 
+    gint_differential::uint128_t next128()
+    {
+        const gint_differential::uint128_t high = next();
+        return (high << 64) | next();
+    }
+
 private:
     uint64_t state_;
 };
@@ -51,13 +57,13 @@ void print_input(const std::vector<uint8_t> & input)
     std::cerr << std::dec << '\n';
 }
 
-void verify_division_oracle_against_native()
+void verify_arithmetic_oracles_against_native()
 {
     deterministic_rng rng(0x6a09e667f3bcc909ULL);
     for (unsigned iteration = 0; iteration < 512; ++iteration)
     {
-        const gint_differential::uint128_t dividend = (static_cast<gint_differential::uint128_t>(rng.next()) << 64) | rng.next();
-        gint_differential::uint128_t divisor = (static_cast<gint_differential::uint128_t>(rng.next()) << 64) | rng.next();
+        const gint_differential::uint128_t dividend = rng.next128();
+        gint_differential::uint128_t divisor = rng.next128();
         if (divisor == 0)
             divisor = 1;
 
@@ -86,6 +92,11 @@ void verify_division_oracle_against_native()
         gint_differential::reference_uint<2> wide_ref_divisor;
         wide_ref_divisor.limbs[0] = static_cast<uint64_t>(divisor);
         wide_ref_divisor.limbs[1] = static_cast<uint64_t>(divisor >> 64);
+        const auto product = gint_differential::reference_product(wide_ref_dividend, wide_ref_divisor);
+        const gint_differential::uint128_t native_product = dividend * divisor;
+        gint_differential::require(
+            product.limbs[0] == static_cast<uint64_t>(native_product) && product.limbs[1] == static_cast<uint64_t>(native_product >> 64),
+            "bitwise product oracle disagrees with native UInt128");
         const gint_differential::wide_reference_divmod_result<2> wide_result
             = gint_differential::wide_reference_divmod(wide_ref_dividend, wide_ref_divisor);
         const gint_differential::uint128_t wide_quotient
@@ -352,7 +363,7 @@ void verify_float_oracle_against_native()
     deterministic_rng rng(0xbb67ae8584caa73bULL);
     for (unsigned iteration = 0; iteration < 256; ++iteration)
     {
-        const gint_differential::uint128_t unsigned_value = (static_cast<gint_differential::uint128_t>(rng.next()) << 64) | rng.next();
+        const gint_differential::uint128_t unsigned_value = rng.next128();
         const gint_differential::int128_t signed_value = static_cast<gint_differential::int128_t>(unsigned_value);
         if (unsigned_value <= max_finite_float_u128)
             verify_unsigned_native_float<float>(unsigned_value, "float oracle random unsigned __int128 calibration failed");
@@ -767,10 +778,11 @@ int main(int argc, char ** argv)
     try
     {
         const size_t iterations_per_seed = argc > 1 ? parse_iterations(argv[1]) : 512;
-        verify_division_oracle_against_native();
+        verify_arithmetic_oracles_against_native();
         const size_t scalar_cases = verify_scalar_chains<64>() + verify_scalar_chains<128>() + verify_scalar_chains<256>()
             + verify_scalar_chains<512>() + verify_scalar_chains<1024>();
-        size_t division_cases = verify_unsigned_division_normalization<128>();
+        size_t division_cases = verify_unsigned_division_normalization<64>();
+        division_cases += verify_unsigned_division_normalization<128>();
         division_cases += verify_unsigned_division_normalization<256>();
         division_cases += verify_unsigned_division_normalization<512>();
         division_cases += verify_unsigned_division_normalization<1024>();

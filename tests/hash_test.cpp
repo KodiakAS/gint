@@ -33,6 +33,28 @@ TEST(WideIntegerHash, SupportsUnorderedMap)
     EXPECT_EQ(values.count(S256(-42)), 0u);
 }
 
+namespace
+{
+template <typename Int>
+void check_hash_limbs()
+{
+    const std::hash<Int> hash;
+    const auto zero = hash(Int(0));
+    for (size_t limb = 0; limb < Int::limbs; ++limb)
+    {
+        const Int bit = Int(1) << (64 * limb);
+        // Allow individual collisions, but varying a limb must affect the hash.
+        EXPECT_TRUE(hash(bit) != zero || hash(bit << 31) != zero || hash(bit << 63) != zero) << "bits=" << Int::bits << ", limb=" << limb;
+    }
+}
+}
+
+TEST(WideIntegerHash, EveryLimbContributes)
+{
+    check_hash_limbs<gint::UInt128>();
+    check_hash_limbs<gint::integer<1024, signed>>();
+}
+
 TEST(WideIntegerHash, EqualValuesHaveEqualHashes)
 {
     using U256 = gint::integer<256, unsigned>;

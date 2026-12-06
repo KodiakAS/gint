@@ -218,24 +218,17 @@ TEST(WideIntegerShift, ExactBoundaryBitCounts)
     using S128 = gint::integer<128, signed>;
     using U256 = gint::integer<256, unsigned>;
 
-    // Left shift by 63 and 64 on 128-bit
-    U128 one = 1;
-    EXPECT_EQ(one << 63, U128(1) << 63);
-    EXPECT_EQ(one << 64, U128(1) << 64);
+    using Native = unsigned __int128;
+    const Native bit63 = Native(1) << 63;
+    const Native bit64 = Native(1) << 64;
+    EXPECT_EQ(U128(1) << 63, U128(bit63));
+    EXPECT_EQ(U128(1) << 64, U128(bit64));
+    EXPECT_EQ(U256(1) << 63, U256(bit63));
+    EXPECT_EQ(U256(1) << 64, U256(bit64));
 
-    // Bridge across limbs: prepare value with lower and next limb bits
-    U256 val = U256(1);
-    U256 v63 = val << 63;
-    U256 v64 = val << 64;
-    EXPECT_NE(v63, U256(0));
-    EXPECT_NE(v64, U256(0));
-    // Shifting by 64 moves limb index by one
-    EXPECT_EQ(v64, (U256(1) << 64));
-
-    // Right shift by 63/64/127/128 on unsigned 128-bit
-    U128 top = U128(1) << 127;
-    EXPECT_EQ(top >> 63, U128(1) << 64);
-    EXPECT_EQ(top >> 64, U128(1) << 63);
+    const U128 top = Native(1) << 127;
+    EXPECT_EQ(top >> 63, U128(bit64));
+    EXPECT_EQ(top >> 64, U128(bit63));
     EXPECT_EQ(top >> 127, U128(1));
     EXPECT_EQ(top >> 128, U128(0));
 
@@ -380,30 +373,18 @@ TEST(WideIntegerShift, SignedArithmeticRightShift)
     EXPECT_EQ(S256(-1) >> 65, S256(-1));
 }
 
-TEST(WideIntegerShift, EdgeCasesSigned512)
+TEST(WideIntegerShift, WideSignedShiftCounts)
 {
     using S512 = gint::integer<512, signed>;
-    S512 x = 42;
-    S512 t = x;
-    t <<= 0;
-    EXPECT_EQ(t, x);
-    t >>= 0;
-    EXPECT_EQ(t, x);
-    t <<= 600; // >= total_bits
-    EXPECT_EQ(t, S512(0));
-    t = x;
-    t >>= 600; // >= total_bits
-    EXPECT_EQ(t, S512(0));
-}
-
-TEST(WideIntegerShift, EdgeCasesSigned512Negative)
-{
-    using S512 = gint::integer<512, signed>;
-    S512 x = -42;
-    S512 t = x;
-    t >>= 600; // >= total_bits
-    // Arithmetic shift of negative by >= width yields -1
-    EXPECT_EQ(t, S512(-1));
+    using S1024 = gint::integer<1024, signed>;
+    const S1024 negative = -(S1024(1) << 960) + 7;
+    for (int shift : {-1, 0, 64, 192, 512, 600, 960, 1024, 1025})
+    {
+        const auto distance = static_cast<std::size_t>(shift > 0 ? shift : 0);
+        expect_shift_operators(S512(42), shift, distance);
+        expect_shift_operators(S512(-42), shift, distance);
+        expect_shift_operators(negative, shift, distance);
+    }
 }
 
 TEST(WideIntegerShift, GenericWideUnsignedMatchesReference)

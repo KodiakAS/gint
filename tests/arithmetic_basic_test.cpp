@@ -1,4 +1,3 @@
-#include <fmt/format.h>
 #include <gint/gint.h>
 #include <gtest/gtest.h>
 
@@ -58,88 +57,15 @@ TEST(WideIntegerArithmetic, Int256SameTypeSubtractionBoundaries)
     EXPECT_EQ(std::numeric_limits<Int256>::max() - Int256(-1), std::numeric_limits<Int256>::min());
 }
 
-enum class ArithOp
+TEST(WideIntegerArithmetic, BasicOps)
 {
-    Add,
-    Sub,
-    Mul,
-    Div,
-    Mod
-};
-
-struct ArithCase
-{
-    ArithOp op;
-    unsigned a;
-    unsigned b;
-    const char * expected;
-};
-
-static std::string arith_case_name(const testing::TestParamInfo<ArithCase> & info)
-{
-    std::string op;
-    switch (info.param.op)
-    {
-        case ArithOp::Add:
-            op = "Add";
-            break;
-        case ArithOp::Sub:
-            op = "Sub";
-            break;
-        case ArithOp::Mul:
-            op = "Mul";
-            break;
-        case ArithOp::Div:
-            op = "Div";
-            break;
-        case ArithOp::Mod:
-            op = "Mod";
-            break;
-    }
-    return fmt::format("{}_{}_{}", op, info.param.a, info.param.b);
+    using U = gint::UInt128;
+    EXPECT_EQ(U(1) + U(2), U(3));
+    EXPECT_EQ(U(100) - U(40), U(60));
+    EXPECT_EQ(U(10) * U(20), U(200));
+    EXPECT_EQ(U(200) / U(10), U(20));
+    EXPECT_EQ(U(200) % U(30), U(20));
 }
-
-class WideIntegerArithmeticTest : public ::testing::TestWithParam<ArithCase>
-{
-};
-
-TEST_P(WideIntegerArithmeticTest, BasicOps)
-{
-    const auto param = GetParam();
-    gint::integer<128, unsigned> a = param.a;
-    gint::integer<128, unsigned> b = param.b;
-    gint::integer<128, unsigned> c = 0;
-    switch (param.op)
-    {
-        case ArithOp::Add:
-            c = a + b;
-            break;
-        case ArithOp::Sub:
-            c = a - b;
-            break;
-        case ArithOp::Mul:
-            c = a * b;
-            break;
-        case ArithOp::Div:
-            c = a / b;
-            break;
-        case ArithOp::Mod:
-            c = a % b;
-            break;
-    }
-    EXPECT_EQ(gint::to_string(c), param.expected);
-}
-
-INSTANTIATE_TEST_SUITE_P(
-    WideIntegerBasic,
-    WideIntegerArithmeticTest,
-    ::testing::Values(
-        ArithCase{ArithOp::Add, 1, 2, "3"},
-        ArithCase{ArithOp::Sub, 100, 40, "60"},
-        ArithCase{ArithOp::Mul, 10, 20, "200"},
-        ArithCase{ArithOp::Div, 200, 10, "20"},
-        ArithCase{ArithOp::Mod, 200, 30, "20"}),
-    arith_case_name);
 
 TEST(WideIntegerArithmetic, SignedArithmetic)
 {

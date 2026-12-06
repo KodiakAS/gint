@@ -210,6 +210,15 @@ TEST(fmt_support, dynamic_width_matches_integer_grammar)
     const gint::Int128 value = 42;
     EXPECT_THROW(static_cast<void>(fmt::format(fmt::runtime("{0:{01}}"), value, 6)), fmt::format_error);
     EXPECT_EQ(fmt::format(fmt::runtime("{1:{0}}"), 6, value), "    42");
+    EXPECT_EQ(fmt::format(fmt::runtime("{:{}}"), value, 6LL), "    42");
+    EXPECT_EQ(fmt::format(fmt::runtime("{:{}}"), value, 6ULL), "    42");
+    EXPECT_THROW(static_cast<void>(fmt::format(fmt::runtime("{:{}}"), value, -1LL)), fmt::format_error);
+    EXPECT_THROW(static_cast<void>(fmt::format(fmt::runtime("{:{}}"), value, 1ULL << 32)), fmt::format_error);
+    for (const char * spec : {"{:{w!}}", "{0:{1!}}", "{:dx}"})
+    {
+        SCOPED_TRACE(spec);
+        EXPECT_THROW(static_cast<void>(fmt::format(fmt::runtime(spec), value, 6, fmt::arg("w", 6))), fmt::format_error);
+    }
     EXPECT_THROW(static_cast<void>(fmt::format(fmt::runtime("{:{}}"), value, 1.5)), fmt::format_error);
     EXPECT_THROW(static_cast<void>(fmt::format(fmt::runtime("{:4{}}"), value, 6)), fmt::format_error);
     EXPECT_THROW(static_cast<void>(fmt::format(fmt::runtime("{0:4{1}}"), value, 6)), fmt::format_error);

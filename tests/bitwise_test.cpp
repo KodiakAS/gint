@@ -1,70 +1,53 @@
-#include <fmt/format.h>
 #include <gint/gint.h>
 #include <gtest/gtest.h>
 
-enum class BitOp
+namespace
 {
-    And,
-    Or,
-    Xor
-};
+template <typename Int, typename Scalar>
+void check_bitwise(const Int & value, Scalar mask, const Int & intersection, const Int & combined, const Int & difference)
+{
+    SCOPED_TRACE(::testing::Message() << "bits=" << Int::bits << ", value=" << value << ", mask=" << Int(mask));
+    EXPECT_EQ(value & mask, intersection);
+    EXPECT_EQ(mask & value, intersection);
+    EXPECT_EQ(value | mask, combined);
+    EXPECT_EQ(mask | value, combined);
+    EXPECT_EQ(value ^ mask, difference);
+    EXPECT_EQ(mask ^ value, difference);
 
-struct BitCase
-{
-    BitOp op;
-    unsigned a;
-    unsigned b;
-    const char * expected;
-};
-
-static std::string bit_case_name(const testing::TestParamInfo<BitCase> & info)
-{
-    std::string op;
-    switch (info.param.op)
-    {
-        case BitOp::And:
-            op = "And";
-            break;
-        case BitOp::Or:
-            op = "Or";
-            break;
-        case BitOp::Xor:
-            op = "Xor";
-            break;
-    }
-    return fmt::format("{}_{}_{}", info.param.a, info.param.b, op);
+    Int assigned = value;
+    assigned &= mask;
+    EXPECT_EQ(assigned, intersection);
+    assigned = value;
+    assigned |= mask;
+    EXPECT_EQ(assigned, combined);
+    assigned = value;
+    assigned ^= mask;
+    EXPECT_EQ(assigned, difference);
+}
 }
 
-class WideIntegerBitwiseTest : public ::testing::TestWithParam<BitCase>
+TEST(WideIntegerBitwise, BasicOps)
 {
-};
-
-TEST_P(WideIntegerBitwiseTest, BasicOps)
-{
-    const auto param = GetParam();
-    gint::integer<128, unsigned> a = param.a;
-    gint::integer<128, unsigned> b = param.b;
-    gint::integer<128, unsigned> c = 0;
-    switch (param.op)
-    {
-        case BitOp::And:
-            c = a & b;
-            break;
-        case BitOp::Or:
-            c = a | b;
-            break;
-        case BitOp::Xor:
-            c = a ^ b;
-            break;
-    }
-    EXPECT_EQ(gint::to_string(c), param.expected);
+    using U = gint::UInt128;
+    check_bitwise(U(10), U(12), U(8), U(14), U(6));
 }
 
-INSTANTIATE_TEST_SUITE_P(
-    WideIntegerBasic,
-    WideIntegerBitwiseTest,
-    ::testing::Values(BitCase{BitOp::And, 10, 12, "8"}, BitCase{BitOp::Or, 10, 12, "14"}, BitCase{BitOp::Xor, 10, 12, "6"}),
-    bit_case_name);
+TEST(WideIntegerBitwise, ScalarExtensionAndTruncation)
+{
+    using U64 = gint::integer<64, unsigned>;
+    using U = gint::UInt256;
+    using S = gint::integer<1024, signed>;
+    using u128 = unsigned __int128;
+    const u128 mask = (u128(1) << 127) | 12;
+    check_bitwise(U64(10), mask, U64(8), U64(14), U64(6));
+
+    const U high = U(1) << 255;
+    const U middle = U(1) << 127;
+    check_bitwise(high + 10, mask, U(8), high + middle + 14, high + middle + 6);
+    check_bitwise(high + 10, __int128(-4), high + 8, U(-2), U(-10) - high);
+    check_bitwise(S(-6), 12u, S(8), S(-2), S(-10));
+    check_bitwise(gint::Int128(-6), -4, gint::Int128(-8), gint::Int128(-2), gint::Int128(6));
+}
 
 TEST(WideIntegerBitwise, BitwiseNot)
 {
