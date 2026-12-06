@@ -509,3 +509,29 @@ TEST(FloatInteropEdges, CompareWithLongDouble_FractionalTail)
     EXPECT_TRUE(d > a);
     EXPECT_FALSE(a == d);
 }
+
+TEST(FloatInteropEdges, Int128DoubleTruncationWrapsBeyondTheSignAndWidthBoundaries)
+{
+    using U128 = unsigned __int128;
+    const unsigned exponents[] = {63, 64, 127, 128, 129, 179, 180};
+    for (const unsigned exponent : exponents)
+    {
+        SCOPED_TRACE(testing::Message() << "exponent=" << exponent);
+        const double power = std::ldexp(1.0, exponent);
+        const double one_tail_bit = std::nextafter(power, std::numeric_limits<double>::infinity());
+        const U128 leading = exponent < 128 ? U128(1) << exponent : 0;
+        const U128 tail = exponent - 52 < 128 ? U128(1) << (exponent - 52) : 0;
+        EXPECT_EQ(gint::UInt128(power), gint::UInt128(leading));
+        EXPECT_EQ(gint::Int128(-power), gint::Int128(-leading));
+        EXPECT_EQ(gint::UInt128(one_tail_bit), gint::UInt128(leading | tail));
+        EXPECT_EQ(gint::Int128(-one_tail_bit), gint::Int128(-(leading | tail)));
+        gint::UInt128 assigned(-1);
+        assigned = -one_tail_bit;
+        EXPECT_EQ(assigned, gint::UInt128(-(leading | tail)));
+        if (exponent >= 128)
+        {
+            expect_float_order(std::numeric_limits<gint::UInt128>::max(), one_tail_bit, -1);
+            expect_float_order(std::numeric_limits<gint::Int128>::min(), -one_tail_bit, 1);
+        }
+    }
+}

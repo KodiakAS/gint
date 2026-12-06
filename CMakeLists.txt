@@ -291,6 +291,8 @@ if(GINT_BUILD_TESTS)
     add_gint_consumer_test(gint_consumer_odr_cxx11 "${GINT_ODR_STATIC_SOURCES}" 11)
     add_gint_consumer_test(gint_consumer_odr_cxx14 "${GINT_ODR_STATIC_SOURCES}" 14)
     add_gint_consumer_test(gint_consumer_header_contract tests/consumer/header_contract.cpp 11)
+    add_gint_consumer_test(gint_consumer_explicit_instantiation tests/consumer/explicit_instantiation.cpp 11)
+    target_compile_options(gint_consumer_explicit_instantiation PRIVATE -fno-asm)
 
     # Use the configured compiler target, including toolchain and architecture flags.
     # The object build exercises the assembler, where Intel operand-size errors surface.

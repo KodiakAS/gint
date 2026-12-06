@@ -70,6 +70,30 @@ static_assert(comparisons_match(Int64(0), -static_cast<__int128>(bit64), 1), "pr
 static_assert(comparisons_match(UInt64(0), bit64, -1), "preserve unsigned 128-bit scalar high bits");
 static_assert(comparisons_match(Int128(-42), -42, 0), "signed 128-bit gint versus signed scalar");
 static_assert(comparisons_match(UInt128(bit127), bit127, 0), "unsigned 128-bit gint versus unsigned 128-bit scalar");
+static_assert(comparisons_match(Int128(-1), bit127 + 1, -1), "negative Int128 compares below a large unsigned native value");
+static_assert(comparisons_match(Int128(bit127 - 1), bit127, -1), "largest Int128 compares below 2^127");
+static_assert(comparisons_match(Int128(bit127), bit127, -1), "native high bit must not compare as a signed high bit");
+static_assert(comparisons_match(Int128(bit64 + 1), Int128(bit64 + 2), -1), "same high limb requires comparing the low limb");
+static_assert(comparisons_match(Int128(-42), static_cast<int64_t>(-42), 0), "signed scalar comparison must sign-extend");
+static_assert(comparisons_match(Int128(0), uint64_t(1) << 63, -1), "u64 comparison must zero-extend");
+static_assert(comparisons_match(UInt128(1), true, 0), "bool comparison");
+static_assert(comparisons_match(UInt128(bit64), int64_t(-1), -1), "UInt128 comparison uses modulo conversion");
+static_assert(comparisons_match(UInt128(bit64), uint64_t(-1), 1), "UInt128 scalar comparison checks the high word");
+
+constexpr bool int128_compound_operations_work()
+{
+    UInt128 value = bit127;
+    value += value;
+    value -= 1;
+    if (value++ != std::numeric_limits<UInt128>::max() || value != 0)
+        return false;
+    --value;
+    value &= UInt128(bit127 | 1);
+    value >>= 127u;
+    return value == 1 && -Int128(bit127) == std::numeric_limits<Int128>::min();
+}
+static_assert(int128_compound_operations_work(), "C++14 evaluates 128-bit arithmetic, bit operations and shifts");
+
 static_assert(comparisons_match(Int256(-42), static_cast<__int128>(-42), 0), "signed 256-bit gint versus 128-bit scalar");
 static_assert(comparisons_match(UInt256(42), 42u, 0), "unsigned 256-bit gint versus unsigned scalar");
 }

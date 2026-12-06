@@ -599,6 +599,125 @@ void verify_deterministic_float_boundaries()
     }
 }
 
+gint_differential::reference_uint<2> reference_words(gint_differential::uint128_t value)
+{
+    gint_differential::reference_uint<2> words;
+    words.limbs[0] = static_cast<uint64_t>(value);
+    words.limbs[1] = static_cast<uint64_t>(value >> 64);
+    return words;
+}
+
+void verify_int128_high_divisor_transitions()
+{
+    using namespace gint_differential;
+    constexpr uint64_t seed = 0x5ec10d;
+    deterministic_rng rng(seed);
+    const uint128_t top_bit = uint128_t(1) << 127;
+    const uint128_t band_bit = top_bit >> 1;
+
+    for (unsigned sample = 0; sample < 96; ++sample)
+    {
+        const uint64_t low = rng.next();
+        const uint64_t high = rng.next();
+        const uint128_t raw = (uint128_t(high) << 64) | low;
+        const uint128_t divisor = sample % 2 ? top_bit | raw : band_bit | (raw & (band_bit - 1));
+        const auto divisor_words = reference_words(divisor);
+        const gint::UInt128 u_divisor(divisor);
+        for (unsigned quotient = 1; quotient <= 3 && divisor <= ~uint128_t(0) / quotient; ++quotient)
+        {
+            const uint128_t product = quotient * divisor;
+            for (int offset : {-1, 0, 1})
+            {
+                if (product == ~uint128_t(0) && offset == 1)
+                    continue;
+                const uint128_t dividend = product + offset;
+                try
+                {
+                    const auto dividend_words = reference_words(dividend);
+                    verify_unsigned_division(gint::UInt128(dividend), u_divisor, dividend_words, divisor_words);
+                    if (divisor >= top_bit)
+                    {
+                        const gint::Int128 min(top_bit);
+                        const auto min_words = reference_words(top_bit);
+                        const auto large_divided_by_min = wide_reference_divmod(divisor_words, min_words);
+                        const auto min_divided_by_large = wide_reference_divmod(min_words, divisor_words);
+                        require(
+                            equal_wide_signed_bits(divisor / min, make_wide_signed_reference<128>(large_divided_by_min.quotient, true)),
+                            "unsigned scalar / signed minimum differs from oracle");
+                        require(
+                            equal_wide_signed_bits(divisor % min, make_wide_signed_reference<128>(large_divided_by_min.remainder, false)),
+                            "unsigned scalar % signed minimum differs from oracle");
+                        require(
+                            equal_wide_signed_bits(min / divisor, make_wide_signed_reference<128>(min_divided_by_large.quotient, true)),
+                            "signed minimum / unsigned scalar differs from oracle");
+                        require(
+                            equal_wide_signed_bits(min % divisor, make_wide_signed_reference<128>(min_divided_by_large.remainder, true)),
+                            "signed minimum % unsigned scalar differs from oracle");
+                    }
+                    if (divisor < top_bit && dividend < top_bit)
+                    {
+                        for (bool lhs_negative : {false, true})
+                            for (bool rhs_negative : {false, true})
+                                verify_wide_signed_division(
+                                    gint::Int128(lhs_negative ? -dividend : dividend),
+                                    gint::Int128(rhs_negative ? -divisor : divisor),
+                                    make_wide_signed_reference<128>(dividend_words, lhs_negative),
+                                    make_wide_signed_reference<128>(divisor_words, rhs_negative));
+                    }
+                }
+                catch (const std::exception &)
+                {
+                    std::cerr << "128-bit quotient transition: seed=" << seed << ", sample=" << sample << ", q=" << quotient
+                              << ", offset=" << offset << ", divisor=" << u_divisor << '\n';
+                    throw;
+                }
+            }
+        }
+    }
+}
+
+template <typename Float, typename Word>
+void verify_ieee_input_words(int exponent_bits)
+{
+    using namespace gint_differential;
+    if (!std::numeric_limits<Float>::is_iec559 || sizeof(Float) != sizeof(Word))
+        return;
+    constexpr uint64_t seed = 0xc2c427;
+    deterministic_rng rng(seed);
+    const int fraction_bits = std::numeric_limits<Float>::digits - 1;
+    const Word fraction_mask = (Word(1) << fraction_bits) - 1;
+    const Word exponent_mask = (Word(1) << exponent_bits) - 1;
+    for (unsigned exponent = 0; exponent <= exponent_mask; ++exponent)
+        for (unsigned shape = 0; shape < 4; ++shape)
+        {
+            const Word fraction = shape == 0 ? 0 : shape == 1 ? 1 : shape == 2 ? fraction_mask : Word(rng.next()) & fraction_mask;
+            const Word raw = (Word(exponent) << fraction_bits) | fraction;
+            const uint64_t low = rng.next();
+            const uint64_t high = rng.next();
+            const uint128_t integer = (uint128_t(high) << 64) | low;
+            for (Word sign : {Word(0), Word(1) << (fraction_bits + exponent_bits)})
+            {
+                const Word bits = raw | sign;
+                Float input;
+                std::memcpy(&input, &bits, sizeof(input));
+                try
+                {
+                    verify_float_integer<128>(reference_words(integer), input);
+                    // Use the independent oracle's truncation to exercise equality
+                    // and fractional tails, as well as comparisons to random integers.
+                    const reference_float_parts<Float> parts(input);
+                    verify_float_integer<128>(reference_float_to_integer<128>(parts, false), input);
+                }
+                catch (const std::exception &)
+                {
+                    std::cerr << "128-bit float input: seed=" << seed << ", precision=" << fraction_bits + 1 << ", raw=0x" << std::hex
+                              << bits << std::dec << ", shape=" << shape << '\n';
+                    throw;
+                }
+            }
+        }
+}
+
 std::string patterned_digits(size_t length, unsigned base)
 {
     std::string result(length, '0');
@@ -657,6 +776,9 @@ int main(int argc, char ** argv)
         division_cases += verify_unsigned_division_normalization<1024>();
         verify_float_oracle_against_native();
         verify_deterministic_float_boundaries();
+        verify_ieee_input_words<float, uint32_t>(8);
+        verify_ieee_input_words<double, uint64_t>(11);
+        verify_int128_high_divisor_transitions();
         verify_uint1024_parser_boundaries();
         // Punctuation immediately before 'a' in ASCII used to underflow in the
         // power-of-two parser's case-folding arithmetic and become digit 9.

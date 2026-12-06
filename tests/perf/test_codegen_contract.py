@@ -585,6 +585,17 @@ LBB1_1:
         _, violations = CODEGEN.evaluate_contract(functions, contract, "x86_64")
         self.assertEqual(len(violations), 1)
 
+    def test_required_instruction_pattern_distinguishes_vector_operands(self):
+        contract = {"functions": {"batch": {
+            "max_instructions": {"aarch64": 4},
+            "required_instruction_pattern": {"aarch64": r"^and(?:\.16b)?\s+v\d+"},
+        }}}
+        for instruction in ("and v0.16b, v1.16b, v2.16b", "and.16b v0, v1, v2"):
+            functions = CODEGEN.parse_assembly("batch:\n    " + instruction + "\n    ret")
+            self.assertEqual(CODEGEN.evaluate_contract(functions, contract, "aarch64")[1], [])
+        functions = CODEGEN.parse_assembly("batch:\n    and x0, x1, x2\n    ret")
+        self.assertEqual(len(CODEGEN.evaluate_contract(functions, contract, "aarch64")[1]), 1)
+
     def test_rejects_forbidden_mnemonics_in_call_tree(self):
         assembly = """
 gint_perf_divmod256_u64:

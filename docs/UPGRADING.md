@@ -25,7 +25,15 @@ target_link_libraries(my_target PRIVATE gint::gint)
 
 ## 升级到 0.9.x
 
-从未版本化的旧 checkout 升级时：
+### ARM64 上的 128 位 ABI
+
+`Int128` 和 `UInt128` 的对齐从 8 字节提高到 16 字节。普通结构
+`struct { char prefix; gint::Int128 value; };` 中，`value` 的偏移从 8 变为 16，
+结构体大小从 24 变为 32。替换头文件后，请全量重编包含这些类型的翻译单元及
+使用其按值接口的库，并同步更新 FFI 声明、嵌入结构体布局和自定义分配器的对齐。
+持久化格式应使用约定字节序或文本。
+
+### 从未版本化的旧 checkout 升级
 
 - **64 位与 128 位标量混算**：有符号 64 位 gint 与有符号 `__int128`，以及无符号 64 位 gint 与原生 128 位标量（含负值）混合比较或除模时，均保留双方完整数值而不再提前截断标量。若旧代码依赖先截断，可先显式构造 `gint::integer<64, signed>(scalar)` 或 `gint::integer<64, unsigned>(scalar)` 再运算。
 - **接入方式**：原有 `#include <gint/gint.h>` 和单头文件方式继续有效；CMake 消费者可使用版本化 package、`gint::gint` 与 `gint::checked`。

@@ -32,25 +32,22 @@ GINT_FORCE_INLINE char * write_decimal_chunk(char * end, uint64_t value) noexcep
 template <size_t Bits, typename Signed>
 inline std::string to_string(const integer<Bits, Signed> & v)
 {
-    integer<Bits, Signed> tmp = v;
-    bool neg = false;
-    if (std::is_same<Signed, signed>::value && (v.data_[integer<Bits, Signed>::limbs - 1] >> 63))
-    {
-        tmp = -v;
-        neg = true;
-    }
-    if (tmp.is_zero())
+    using Int = integer<Bits, unsigned>;
+    using Division = detail::division_ops<Bits, unsigned>;
+    const bool neg = std::is_same<Signed, signed>::value && (v.storage_.limb(Int::limbs - 1) >> 63);
+    Int tmp(v);
+    if (neg)
+        tmp = -tmp;
+    if (!tmp)
         return "0";
 
-    using Int = integer<Bits, Signed>;
-    using Division = detail::division_ops<Bits, Signed>;
     const typename Int::limb_type base = 10000000000000000000ULL; // 1e19
     const unsigned chunk_digits = 19;
 
     constexpr size_t max_chunks = (Bits + 62) / 63; // 10^19 exceeds 2^63.
     std::array<typename Int::limb_type, max_chunks> chunks = {{}};
     size_t chunk_count = 0;
-    while (!tmp.is_zero())
+    while (tmp)
     {
         Int q;
         const typename Int::limb_type rem = Division::template div_mod_small_constant<base>(tmp, q);
@@ -273,9 +270,9 @@ inline std::string to_base_string(const integer<Bits, Signed> & value, unsigned 
         const size_t bit = digit_index * bits_per_digit;
         const size_t limb_index = bit / 64;
         const unsigned shift = static_cast<unsigned>(bit % 64);
-        unsigned digit = static_cast<unsigned>((value.data_[limb_index] >> shift) & mask);
+        unsigned digit = static_cast<unsigned>((value.storage_.limb(limb_index) >> shift) & mask);
         if (shift + bits_per_digit > 64 && limb_index + 1 < integer<Bits, Signed>::limbs)
-            digit |= static_cast<unsigned>(value.data_[limb_index + 1] << (64 - shift)) & mask;
+            digit |= static_cast<unsigned>(value.storage_.limb(limb_index + 1) << (64 - shift)) & mask;
 
         *next_digit++ = format_digit(digit, uppercase);
     }
@@ -327,6 +324,18 @@ GINT_FORCE_INLINE void append_power_of_two_chunk(uint64_t * data, uint64_t chunk
     for (size_t i = Limbs; i-- > 1;)
         data[i] = (data[i] << Shift) | (data[i - 1] >> inv_shift);
     data[0] = (data[0] << Shift) | chunk;
+}
+
+template <unsigned Shift, size_t Bits>
+GINT_FORCE_INLINE void append_power_of_two_chunk(integer_storage<Bits> & storage, uint64_t chunk) noexcept
+{
+    append_power_of_two_chunk<Bits / 64, Shift>(storage.words, chunk, std::integral_constant<bool, Shift == 64>{});
+}
+
+template <unsigned Shift>
+GINT_FORCE_INLINE void append_power_of_two_chunk(native_storage & storage, uint64_t chunk) noexcept
+{
+    storage.value_ = (storage.value_ << Shift) | chunk;
 }
 
 template <unsigned BitsPerDigit>
@@ -401,8 +410,7 @@ GINT_FORCE_INLINE integer<Bits, Signed> parse_power_of_two_range(const char * be
     size_t digits_left = static_cast<size_t>(end - begin);
     if (digits_left <= chunk_digits)
     {
-        result.data_[0] = parse_power_of_two_digits<BitsPerDigit>(cursor, end);
-        return result;
+        return Int(parse_power_of_two_digits<BitsPerDigit>(cursor, end));
     }
 
     size_t current_chunk_digits = digits_left % chunk_digits;
@@ -419,13 +427,13 @@ GINT_FORCE_INLINE integer<Bits, Signed> parse_power_of_two_range(const char * be
         {
             if (first_chunk)
             {
-                result.data_[0] = chunk;
+                result = chunk;
                 first_chunk = false;
             }
             else
             {
                 constexpr unsigned shift = static_cast<unsigned>(chunk_digits * BitsPerDigit);
-                append_power_of_two_chunk<Int::limbs, shift>(result.data_, chunk, std::integral_constant<bool, (shift == 64u)>{});
+                append_power_of_two_chunk<shift>(result.storage_, chunk);
             }
         }
         else if (digits_left <= Bits / BitsPerDigit)
@@ -435,9 +443,9 @@ GINT_FORCE_INLINE integer<Bits, Signed> parse_power_of_two_range(const char * be
             {
                 const size_t limb_index = bit_offset / 64u;
                 const unsigned shift = static_cast<unsigned>(bit_offset % 64u);
-                result.data_[limb_index] |= chunk << shift;
+                result.storage_.set_limb(limb_index, result.storage_.limb(limb_index) | (chunk << shift));
                 if (shift && limb_index + 1 < Int::limbs)
-                    result.data_[limb_index + 1] |= chunk >> (64u - shift);
+                    result.storage_.set_limb(limb_index + 1, result.storage_.limb(limb_index + 1) | (chunk >> (64u - shift)));
             }
         }
         current_chunk_digits = chunk_digits;
@@ -522,13 +530,12 @@ GINT_FORCE_INLINE integer<Bits, Signed> integer<Bits, Signed>::parse_decimal_ran
     const size_t first_digits = 1u + (digits_left - 1u) % decimal_chunk_digits;
     const limb_type first = detail::parse_decimal_chunk(cursor, first_digits);
 
-    integer result;
-    result.data_[0] = first;
+    integer result(first);
     size_t used = first != 0 ? 1u : 0u;
     while (cursor != end)
     {
         const limb_type chunk = detail::parse_decimal_chunk(cursor, decimal_chunk_digits);
-        result.mul_add_limb_used(decimal_chunk_base, chunk, used);
+        mul_add_limb(result.storage_, decimal_chunk_base, chunk, used);
     }
     return negative ? -result : result;
 }
@@ -551,6 +558,7 @@ integer<Bits, Signed>::parse_multiply_add_range(const char * pos, const char * e
 
     integer result;
     bool first_chunk = true;
+    size_t used = limbs;
     size_t digits_left = static_cast<size_t>(end - pos);
     size_t current_chunk_digits = digits_left % chunk_digits;
     if (current_chunk_digits == 0)
@@ -573,7 +581,7 @@ integer<Bits, Signed>::parse_multiply_add_range(const char * pos, const char * e
         }
         else
         {
-            result.mul_add_limb(chunk_base, chunk);
+            mul_add_limb(result.storage_, chunk_base, chunk, used);
         }
         digits_left -= current_chunk_digits;
         current_chunk_digits = chunk_digits;
