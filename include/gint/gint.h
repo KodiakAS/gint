@@ -283,21 +283,6 @@ struct storage_count
     static constexpr size_t value = Bits / 64;
 };
 
-template <size_t Bits, bool NeedsLimit = (Bits < 256)>
-struct signed_promotion_limit;
-
-template <size_t Bits>
-struct signed_promotion_limit<Bits, true>
-{
-    static constexpr unsigned __int128 value() noexcept { return static_cast<unsigned __int128>(1) << (Bits - 1); }
-};
-
-template <size_t Bits>
-struct signed_promotion_limit<Bits, false>
-{
-    static constexpr unsigned __int128 value() noexcept { return 0; }
-};
-
 template <size_t... I>
 struct index_sequence
 {
@@ -314,53 +299,25 @@ struct make_index_sequence<0, I...>
     using type = index_sequence<I...>;
 };
 
-// These custom type traits extend std::is_integral / std::is_signed / std::is_unsigned
-// to support the GCC-specific built-in types __int128 and unsigned __int128 in
-// strict -std=c++11 mode.
+// Some standard libraries exclude native 128-bit integers in strict C++11 mode.
 template <typename T>
-struct is_integral : std::is_integral<T>
-{
-};
-
-template <>
-struct is_integral<__int128> : std::true_type
-{
-};
-
-template <>
-struct is_integral<unsigned __int128> : std::true_type
-{
-};
+using is_signed = std::integral_constant<bool, std::is_signed<T>::value || std::is_same<T, __int128>::value>;
 
 template <typename T>
-struct is_signed : std::is_signed<T>
-{
-};
-
-template <>
-struct is_signed<__int128> : std::true_type
-{
-};
-
-template <>
-struct is_signed<unsigned __int128> : std::false_type
-{
-};
+using is_unsigned = std::integral_constant<bool, std::is_unsigned<T>::value || std::is_same<T, unsigned __int128>::value>;
 
 template <typename T>
-struct is_unsigned : std::is_unsigned<T>
-{
-};
+using is_native_128 = std::integral_constant<bool, std::is_same<T, __int128>::value || std::is_same<T, unsigned __int128>::value>;
 
-template <>
-struct is_unsigned<__int128> : std::false_type
-{
-};
+template <typename T>
+using is_integral = std::integral_constant<bool, std::is_integral<T>::value || is_native_128<T>::value>;
 
-template <>
-struct is_unsigned<unsigned __int128> : std::true_type
-{
-};
+template <typename T>
+using enable_integral = typename std::enable_if<is_integral<T>::value, int>::type;
+template <typename T>
+using enable_float = typename std::enable_if<std::is_floating_point<T>::value, int>::type;
+template <typename T>
+using enable_scalar = typename std::enable_if<is_integral<T>::value || std::is_floating_point<T>::value, int>::type;
 
 GINT_CONSTEXPR14 GINT_FORCE_INLINE void store_u128(uint64_t * data, unsigned __int128 value) noexcept
 {
@@ -994,54 +951,35 @@ GINT_FORCE_INLINE void scalar_add_sub_runtime<16, true>(uint64_t * dst, const ui
 template <>
 GINT_FORCE_INLINE void scalar_add_sub_runtime<4, false>(uint64_t * dst, const uint64_t * lhs, uint64_t rhs) noexcept
 {
-    uint64_t word0 = lhs[0];
-    uint64_t word1 = lhs[1];
-    uint64_t word2 = lhs[2];
-    uint64_t word3 = lhs[3];
+    uint64_t words[4] = {lhs[0], lhs[1], lhs[2], lhs[3]};
     __asm__("{addq %[rhs], %0|add %0, %[rhs]}\n\t"
             "{adcq $0, %1|adc %1, 0}\n\t"
             "{adcq $0, %2|adc %2, 0}\n\t"
             "{adcq $0, %3|adc %3, 0}\n\t"
-            : "+&r"(word0), "+&r"(word1), "+&r"(word2), "+&r"(word3)
+            : "+&r"(words[0]), "+&r"(words[1]), "+&r"(words[2]), "+&r"(words[3])
             : [rhs] "r"(rhs)
             : "cc");
-    dst[0] = word0;
-    dst[1] = word1;
-    dst[2] = word2;
-    dst[3] = word3;
+    __builtin_memcpy(dst, words, sizeof(words));
 }
 
 template <>
 GINT_FORCE_INLINE void scalar_add_sub_runtime<4, true>(uint64_t * dst, const uint64_t * lhs, uint64_t rhs) noexcept
 {
-    uint64_t word0 = lhs[0];
-    uint64_t word1 = lhs[1];
-    uint64_t word2 = lhs[2];
-    uint64_t word3 = lhs[3];
+    uint64_t words[4] = {lhs[0], lhs[1], lhs[2], lhs[3]};
     __asm__("{subq %[rhs], %0|sub %0, %[rhs]}\n\t"
             "{sbbq $0, %1|sbb %1, 0}\n\t"
             "{sbbq $0, %2|sbb %2, 0}\n\t"
             "{sbbq $0, %3|sbb %3, 0}\n\t"
-            : "+&r"(word0), "+&r"(word1), "+&r"(word2), "+&r"(word3)
+            : "+&r"(words[0]), "+&r"(words[1]), "+&r"(words[2]), "+&r"(words[3])
             : [rhs] "r"(rhs)
             : "cc");
-    dst[0] = word0;
-    dst[1] = word1;
-    dst[2] = word2;
-    dst[3] = word3;
+    __builtin_memcpy(dst, words, sizeof(words));
 }
 
 template <>
 GINT_FORCE_INLINE void scalar_add_sub_runtime<8, false>(uint64_t * dst, const uint64_t * lhs, uint64_t rhs) noexcept
 {
-    uint64_t word0 = lhs[0];
-    uint64_t word1 = lhs[1];
-    uint64_t word2 = lhs[2];
-    uint64_t word3 = lhs[3];
-    uint64_t word4 = lhs[4];
-    uint64_t word5 = lhs[5];
-    uint64_t word6 = lhs[6];
-    uint64_t word7 = lhs[7];
+    uint64_t words[8] = {lhs[0], lhs[1], lhs[2], lhs[3], lhs[4], lhs[5], lhs[6], lhs[7]};
     __asm__("{addq %[rhs], %0|add %0, %[rhs]}\n\t"
             "{adcq $0, %1|adc %1, 0}\n\t"
             "{adcq $0, %2|adc %2, 0}\n\t"
@@ -1050,30 +988,23 @@ GINT_FORCE_INLINE void scalar_add_sub_runtime<8, false>(uint64_t * dst, const ui
             "{adcq $0, %5|adc %5, 0}\n\t"
             "{adcq $0, %6|adc %6, 0}\n\t"
             "{adcq $0, %7|adc %7, 0}\n\t"
-            : "+&r"(word0), "+&r"(word1), "+&r"(word2), "+&r"(word3), "+&r"(word4), "+&r"(word5), "+&r"(word6), "+&r"(word7)
+            : "+&r"(words[0]),
+              "+&r"(words[1]),
+              "+&r"(words[2]),
+              "+&r"(words[3]),
+              "+&r"(words[4]),
+              "+&r"(words[5]),
+              "+&r"(words[6]),
+              "+&r"(words[7])
             : [rhs] "r"(rhs)
             : "cc");
-    dst[0] = word0;
-    dst[1] = word1;
-    dst[2] = word2;
-    dst[3] = word3;
-    dst[4] = word4;
-    dst[5] = word5;
-    dst[6] = word6;
-    dst[7] = word7;
+    __builtin_memcpy(dst, words, sizeof(words));
 }
 
 template <>
 GINT_FORCE_INLINE void scalar_add_sub_runtime<8, true>(uint64_t * dst, const uint64_t * lhs, uint64_t rhs) noexcept
 {
-    uint64_t word0 = lhs[0];
-    uint64_t word1 = lhs[1];
-    uint64_t word2 = lhs[2];
-    uint64_t word3 = lhs[3];
-    uint64_t word4 = lhs[4];
-    uint64_t word5 = lhs[5];
-    uint64_t word6 = lhs[6];
-    uint64_t word7 = lhs[7];
+    uint64_t words[8] = {lhs[0], lhs[1], lhs[2], lhs[3], lhs[4], lhs[5], lhs[6], lhs[7]};
     __asm__("{subq %[rhs], %0|sub %0, %[rhs]}\n\t"
             "{sbbq $0, %1|sbb %1, 0}\n\t"
             "{sbbq $0, %2|sbb %2, 0}\n\t"
@@ -1082,17 +1013,17 @@ GINT_FORCE_INLINE void scalar_add_sub_runtime<8, true>(uint64_t * dst, const uin
             "{sbbq $0, %5|sbb %5, 0}\n\t"
             "{sbbq $0, %6|sbb %6, 0}\n\t"
             "{sbbq $0, %7|sbb %7, 0}\n\t"
-            : "+&r"(word0), "+&r"(word1), "+&r"(word2), "+&r"(word3), "+&r"(word4), "+&r"(word5), "+&r"(word6), "+&r"(word7)
+            : "+&r"(words[0]),
+              "+&r"(words[1]),
+              "+&r"(words[2]),
+              "+&r"(words[3]),
+              "+&r"(words[4]),
+              "+&r"(words[5]),
+              "+&r"(words[6]),
+              "+&r"(words[7])
             : [rhs] "r"(rhs)
             : "cc");
-    dst[0] = word0;
-    dst[1] = word1;
-    dst[2] = word2;
-    dst[3] = word3;
-    dst[4] = word4;
-    dst[5] = word5;
-    dst[6] = word6;
-    dst[7] = word7;
+    __builtin_memcpy(dst, words, sizeof(words));
 }
 
 // Split into two eight-limb chains to fit in GPRs. SETC saves CF as 0 or 1.
@@ -1102,14 +1033,7 @@ template <>
 GINT_FORCE_INLINE void scalar_add_sub_runtime<16, false>(uint64_t * dst, const uint64_t * lhs, uint64_t rhs) noexcept
 {
     uint8_t carry;
-    uint64_t word0 = lhs[0];
-    uint64_t word1 = lhs[1];
-    uint64_t word2 = lhs[2];
-    uint64_t word3 = lhs[3];
-    uint64_t word4 = lhs[4];
-    uint64_t word5 = lhs[5];
-    uint64_t word6 = lhs[6];
-    uint64_t word7 = lhs[7];
+    uint64_t words[8] = {lhs[0], lhs[1], lhs[2], lhs[3], lhs[4], lhs[5], lhs[6], lhs[7]};
     __asm__("{addq %[rhs], %0|add %0, %[rhs]}\n\t"
             "{adcq $0, %1|adc %1, 0}\n\t"
             "{adcq $0, %2|adc %2, 0}\n\t"
@@ -1119,34 +1043,20 @@ GINT_FORCE_INLINE void scalar_add_sub_runtime<16, false>(uint64_t * dst, const u
             "{adcq $0, %6|adc %6, 0}\n\t"
             "{adcq $0, %7|adc %7, 0}\n\t"
             "setc %[carry]"
-            : "+&r"(word0),
-              "+&r"(word1),
-              "+&r"(word2),
-              "+&r"(word3),
-              "+&r"(word4),
-              "+&r"(word5),
-              "+&r"(word6),
-              "+&r"(word7),
+            : "+&r"(words[0]),
+              "+&r"(words[1]),
+              "+&r"(words[2]),
+              "+&r"(words[3]),
+              "+&r"(words[4]),
+              "+&r"(words[5]),
+              "+&r"(words[6]),
+              "+&r"(words[7]),
               [carry] "=q"(carry)
             : [rhs] "r"(rhs)
             : "cc");
-    dst[0] = word0;
-    dst[1] = word1;
-    dst[2] = word2;
-    dst[3] = word3;
-    dst[4] = word4;
-    dst[5] = word5;
-    dst[6] = word6;
-    dst[7] = word7;
+    __builtin_memcpy(dst, words, sizeof(words));
 
-    word0 = lhs[8];
-    word1 = lhs[9];
-    word2 = lhs[10];
-    word3 = lhs[11];
-    word4 = lhs[12];
-    word5 = lhs[13];
-    word6 = lhs[14];
-    word7 = lhs[15];
+    uint64_t upper[8] = {lhs[8], lhs[9], lhs[10], lhs[11], lhs[12], lhs[13], lhs[14], lhs[15]};
     __asm__("{addb $-1, %[carry]|add %[carry], -1}\n\t"
             "{adcq $0, %0|adc %0, 0}\n\t"
             "{adcq $0, %1|adc %1, 0}\n\t"
@@ -1156,39 +1066,25 @@ GINT_FORCE_INLINE void scalar_add_sub_runtime<16, false>(uint64_t * dst, const u
             "{adcq $0, %5|adc %5, 0}\n\t"
             "{adcq $0, %6|adc %6, 0}\n\t"
             "{adcq $0, %7|adc %7, 0}\n\t"
-            : "+&r"(word0),
-              "+&r"(word1),
-              "+&r"(word2),
-              "+&r"(word3),
-              "+&r"(word4),
-              "+&r"(word5),
-              "+&r"(word6),
-              "+&r"(word7),
+            : "+&r"(upper[0]),
+              "+&r"(upper[1]),
+              "+&r"(upper[2]),
+              "+&r"(upper[3]),
+              "+&r"(upper[4]),
+              "+&r"(upper[5]),
+              "+&r"(upper[6]),
+              "+&r"(upper[7]),
               [carry] "+&q"(carry)
             :
             : "cc");
-    dst[8] = word0;
-    dst[9] = word1;
-    dst[10] = word2;
-    dst[11] = word3;
-    dst[12] = word4;
-    dst[13] = word5;
-    dst[14] = word6;
-    dst[15] = word7;
+    __builtin_memcpy(dst + 8, upper, sizeof(upper));
 }
 
 template <>
 GINT_FORCE_INLINE void scalar_add_sub_runtime<16, true>(uint64_t * dst, const uint64_t * lhs, uint64_t rhs) noexcept
 {
     uint8_t carry;
-    uint64_t word0 = lhs[0];
-    uint64_t word1 = lhs[1];
-    uint64_t word2 = lhs[2];
-    uint64_t word3 = lhs[3];
-    uint64_t word4 = lhs[4];
-    uint64_t word5 = lhs[5];
-    uint64_t word6 = lhs[6];
-    uint64_t word7 = lhs[7];
+    uint64_t words[8] = {lhs[0], lhs[1], lhs[2], lhs[3], lhs[4], lhs[5], lhs[6], lhs[7]};
     __asm__("{subq %[rhs], %0|sub %0, %[rhs]}\n\t"
             "{sbbq $0, %1|sbb %1, 0}\n\t"
             "{sbbq $0, %2|sbb %2, 0}\n\t"
@@ -1198,34 +1094,20 @@ GINT_FORCE_INLINE void scalar_add_sub_runtime<16, true>(uint64_t * dst, const ui
             "{sbbq $0, %6|sbb %6, 0}\n\t"
             "{sbbq $0, %7|sbb %7, 0}\n\t"
             "setc %[carry]"
-            : "+&r"(word0),
-              "+&r"(word1),
-              "+&r"(word2),
-              "+&r"(word3),
-              "+&r"(word4),
-              "+&r"(word5),
-              "+&r"(word6),
-              "+&r"(word7),
+            : "+&r"(words[0]),
+              "+&r"(words[1]),
+              "+&r"(words[2]),
+              "+&r"(words[3]),
+              "+&r"(words[4]),
+              "+&r"(words[5]),
+              "+&r"(words[6]),
+              "+&r"(words[7]),
               [carry] "=q"(carry)
             : [rhs] "r"(rhs)
             : "cc");
-    dst[0] = word0;
-    dst[1] = word1;
-    dst[2] = word2;
-    dst[3] = word3;
-    dst[4] = word4;
-    dst[5] = word5;
-    dst[6] = word6;
-    dst[7] = word7;
+    __builtin_memcpy(dst, words, sizeof(words));
 
-    word0 = lhs[8];
-    word1 = lhs[9];
-    word2 = lhs[10];
-    word3 = lhs[11];
-    word4 = lhs[12];
-    word5 = lhs[13];
-    word6 = lhs[14];
-    word7 = lhs[15];
+    uint64_t upper[8] = {lhs[8], lhs[9], lhs[10], lhs[11], lhs[12], lhs[13], lhs[14], lhs[15]};
     __asm__("{addb $-1, %[carry]|add %[carry], -1}\n\t"
             "{sbbq $0, %0|sbb %0, 0}\n\t"
             "{sbbq $0, %1|sbb %1, 0}\n\t"
@@ -1235,25 +1117,18 @@ GINT_FORCE_INLINE void scalar_add_sub_runtime<16, true>(uint64_t * dst, const ui
             "{sbbq $0, %5|sbb %5, 0}\n\t"
             "{sbbq $0, %6|sbb %6, 0}\n\t"
             "{sbbq $0, %7|sbb %7, 0}\n\t"
-            : "+&r"(word0),
-              "+&r"(word1),
-              "+&r"(word2),
-              "+&r"(word3),
-              "+&r"(word4),
-              "+&r"(word5),
-              "+&r"(word6),
-              "+&r"(word7),
+            : "+&r"(upper[0]),
+              "+&r"(upper[1]),
+              "+&r"(upper[2]),
+              "+&r"(upper[3]),
+              "+&r"(upper[4]),
+              "+&r"(upper[5]),
+              "+&r"(upper[6]),
+              "+&r"(upper[7]),
               [carry] "+&q"(carry)
             :
             : "cc");
-    dst[8] = word0;
-    dst[9] = word1;
-    dst[10] = word2;
-    dst[11] = word3;
-    dst[12] = word4;
-    dst[13] = word5;
-    dst[14] = word6;
-    dst[15] = word7;
+    __builtin_memcpy(dst + 8, upper, sizeof(upper));
 }
 #endif
 
@@ -1942,13 +1817,13 @@ public:
         return *this = integer(other);
     }
 
-    template <typename T, typename std::enable_if<detail::is_integral<T>::value, int>::type = 0>
+    template <typename T, detail::enable_integral<T> = 0>
     constexpr integer(T value) noexcept
         : storage_(value)
     {
     }
 
-    template <typename T, typename std::enable_if<std::is_floating_point<T>::value, int>::type = 0>
+    template <typename T, detail::enable_float<T> = 0>
     integer(T v) noexcept
     {
         assign_float(v);
@@ -2016,33 +1891,25 @@ private:
 
 public:
     // Assignment operators
-    template <typename T, typename std::enable_if<detail::is_integral<T>::value, int>::type = 0>
+    template <typename T, detail::enable_integral<T> = 0>
     GINT_CONSTEXPR14 integer & operator=(T v) noexcept
     {
         return *this = integer(v);
     }
 
-    template <typename T, typename std::enable_if<std::is_floating_point<T>::value, int>::type = 0>
+    template <typename T, detail::enable_float<T> = 0>
     integer & operator=(T v) noexcept
     {
         assign_float(v);
         return *this;
     }
 
-    integer & operator=(const std::string & text)
-    {
-        *this = from_string<Bits, Signed>(text);
-        return *this;
-    }
+    integer & operator=(const std::string & text) { return *this = from_string<Bits, Signed>(text); }
 
-    integer & operator=(const char * text)
-    {
-        *this = from_string<Bits, Signed>(text);
-        return *this;
-    }
+    integer & operator=(const char * text) { return *this = from_string<Bits, Signed>(text); }
 
     // Conversion operators
-    template <typename T, typename std::enable_if<detail::is_integral<T>::value, int>::type = 0>
+    template <typename T, detail::enable_integral<T> = 0>
     GINT_CONSTEXPR14 explicit operator T() const noexcept
     {
         return integral_cast<T>(storage_);
@@ -2084,7 +1951,7 @@ public:
 
     GINT_FORCE_INLINE GINT_HIDDEN_VISIBILITY integer & operator/=(const integer & rhs) { return *this = *this / rhs; }
 
-    template <typename T, typename std::enable_if<detail::is_integral<T>::value || std::is_floating_point<T>::value, int>::type = 0>
+    template <typename T, detail::enable_scalar<T> = 0>
     GINT_FORCE_INLINE GINT_HIDDEN_VISIBILITY integer & operator/=(T rhs)
     {
         return *this = *this / rhs;
@@ -2092,7 +1959,7 @@ public:
 
     GINT_FORCE_INLINE GINT_HIDDEN_VISIBILITY integer & operator%=(const integer & rhs) { return *this = *this % rhs; }
 
-    template <typename T, typename std::enable_if<detail::is_integral<T>::value || std::is_floating_point<T>::value, int>::type = 0>
+    template <typename T, detail::enable_scalar<T> = 0>
     GINT_FORCE_INLINE GINT_HIDDEN_VISIBILITY integer & operator%=(T rhs)
     {
         return *this = *this % rhs;
@@ -2110,14 +1977,14 @@ public:
     // - Non-positive shift amounts are a no-op by design (avoids UB).
     // - Right shift is arithmetic for signed integers (sign-propagating),
     //   and logical (zero-fill) for unsigned.
-    template <typename T, typename std::enable_if<detail::is_integral<T>::value, int>::type = 0>
+    template <typename T, detail::enable_integral<T> = 0>
     GINT_CONSTEXPR14 GINT_FORCE_INLINE integer & operator<<=(T n) noexcept
     {
         shift_assign<false>(storage_, n);
         return *this;
     }
 
-    template <typename T, typename std::enable_if<detail::is_integral<T>::value, int>::type = 0>
+    template <typename T, detail::enable_integral<T> = 0>
     GINT_CONSTEXPR14 GINT_FORCE_INLINE integer & operator>>=(T n) noexcept
     {
         shift_assign<true>(storage_, n);
@@ -2615,13 +2482,13 @@ public:
 
     GINT_CONSTEXPR14 friend GINT_FORCE_INLINE integer operator+(limb_type lhs, const integer & rhs) noexcept { return rhs + lhs; }
 
-    template <typename T, typename std::enable_if<detail::is_integral<T>::value || std::is_floating_point<T>::value, int>::type = 0>
+    template <typename T, detail::enable_scalar<T> = 0>
     friend GINT_CONSTEXPR14 integer operator+(const integer & lhs, T rhs) noexcept
     {
         return lhs + integer(rhs);
     }
 
-    template <typename T, typename std::enable_if<detail::is_integral<T>::value || std::is_floating_point<T>::value, int>::type = 0>
+    template <typename T, detail::enable_scalar<T> = 0>
     friend GINT_CONSTEXPR14 integer operator+(T lhs, const integer & rhs) noexcept
     {
         return rhs + lhs;
@@ -2637,13 +2504,13 @@ public:
         return scalar_add_sub<true>(lhs.storage_, rhs);
     }
 
-    template <typename T, typename std::enable_if<detail::is_integral<T>::value || std::is_floating_point<T>::value, int>::type = 0>
+    template <typename T, detail::enable_scalar<T> = 0>
     friend GINT_CONSTEXPR14 integer operator-(const integer & lhs, T rhs) noexcept
     {
         return lhs - integer(rhs);
     }
 
-    template <typename T, typename std::enable_if<detail::is_integral<T>::value || std::is_floating_point<T>::value, int>::type = 0>
+    template <typename T, detail::enable_scalar<T> = 0>
     friend GINT_CONSTEXPR14 integer operator-(T lhs, const integer & rhs) noexcept
     {
         return subtract_from(lhs, rhs, rhs.storage_);
@@ -2654,13 +2521,13 @@ public:
         return bitwise_value<detail::bitwise_op::bit_and>(lhs.storage_, rhs.storage_);
     }
 
-    template <typename T, typename std::enable_if<detail::is_integral<T>::value, int>::type = 0>
+    template <typename T, detail::enable_integral<T> = 0>
     GINT_CONSTEXPR14 friend integer operator&(const integer & lhs, T rhs) noexcept
     {
         return and_scalar(lhs, lhs.storage_, rhs);
     }
 
-    template <typename T, typename std::enable_if<detail::is_integral<T>::value, int>::type = 0>
+    template <typename T, detail::enable_integral<T> = 0>
     GINT_CONSTEXPR14 friend integer operator&(T lhs, const integer & rhs) noexcept
     {
         return rhs & lhs;
@@ -2671,13 +2538,13 @@ public:
         return bitwise_value<detail::bitwise_op::bit_or>(lhs.storage_, rhs.storage_);
     }
 
-    template <typename T, typename std::enable_if<detail::is_integral<T>::value, int>::type = 0>
+    template <typename T, detail::enable_integral<T> = 0>
     GINT_CONSTEXPR14 friend integer operator|(const integer & lhs, T rhs) noexcept
     {
         return lhs | integer(rhs);
     }
 
-    template <typename T, typename std::enable_if<detail::is_integral<T>::value, int>::type = 0>
+    template <typename T, detail::enable_integral<T> = 0>
     GINT_CONSTEXPR14 friend integer operator|(T lhs, const integer & rhs) noexcept
     {
         return rhs | lhs;
@@ -2688,13 +2555,13 @@ public:
         return bitwise_value<detail::bitwise_op::bit_xor>(lhs.storage_, rhs.storage_);
     }
 
-    template <typename T, typename std::enable_if<detail::is_integral<T>::value, int>::type = 0>
+    template <typename T, detail::enable_integral<T> = 0>
     GINT_CONSTEXPR14 friend integer operator^(const integer & lhs, T rhs) noexcept
     {
         return lhs ^ integer(rhs);
     }
 
-    template <typename T, typename std::enable_if<detail::is_integral<T>::value, int>::type = 0>
+    template <typename T, detail::enable_integral<T> = 0>
     GINT_CONSTEXPR14 friend integer operator^(T lhs, const integer & rhs) noexcept
     {
         return rhs ^ lhs;
@@ -2799,29 +2666,23 @@ public:
 
     friend integer operator*(limb_type lhs, integer rhs) noexcept { return rhs * lhs; }
 
-    template <typename T, typename std::enable_if<detail::is_integral<T>::value, int>::type = 0>
+    template <typename T, detail::enable_integral<T> = 0>
     friend GINT_FORCE_INLINE integer operator*(integer lhs, T rhs) noexcept
     {
         return lhs.multiply_scalar(lhs.storage_, rhs);
     }
 
-    template <typename T, typename std::enable_if<detail::is_integral<T>::value, int>::type = 0>
+    template <typename T, detail::enable_scalar<T> = 0>
     friend integer operator*(T lhs, integer rhs) noexcept
     {
         return rhs * lhs;
     }
 
-    template <typename T, typename std::enable_if<std::is_floating_point<T>::value, int>::type = 0>
+    template <typename T, detail::enable_float<T> = 0>
     friend integer operator*(integer lhs, T rhs) noexcept
     {
         lhs *= integer(rhs);
         return lhs;
-    }
-
-    template <typename T, typename std::enable_if<std::is_floating_point<T>::value, int>::type = 0>
-    friend integer operator*(T lhs, integer rhs) noexcept
-    {
-        return rhs * lhs;
     }
 
     friend GINT_HIDDEN_VISIBILITY GINT_FORCE_INLINE integer operator/(inline_dividend lhs, const integer & rhs)
@@ -2950,19 +2811,19 @@ public:
         return Division::template reverse_scalar<true>(lhs, rhs);
     }
 
-    template <typename T, typename std::enable_if<detail::is_integral<T>::value, int>::type = 0>
+    template <typename T, detail::enable_integral<T> = 0>
     friend GINT_HIDDEN_VISIBILITY integer operator/(integer lhs, T rhs)
     {
         return Division::divide(lhs, rhs);
     }
 
-    template <typename T, typename std::enable_if<detail::is_integral<T>::value, int>::type = 0>
+    template <typename T, detail::enable_integral<T> = 0>
     friend GINT_HIDDEN_VISIBILITY integer operator/(T lhs, integer rhs)
     {
         return Division::template reverse_scalar<false>(lhs, rhs);
     }
 
-    template <typename T, typename std::enable_if<std::is_floating_point<T>::value, int>::type = 0>
+    template <typename T, detail::enable_float<T> = 0>
     friend GINT_HIDDEN_VISIBILITY integer operator/(integer lhs, T rhs)
     {
         if (infinite_divmod_operand<false>(rhs))
@@ -2972,7 +2833,7 @@ public:
         return lhs / div;
     }
 
-    template <typename T, typename std::enable_if<std::is_floating_point<T>::value, int>::type = 0>
+    template <typename T, detail::enable_float<T> = 0>
     friend GINT_HIDDEN_VISIBILITY integer operator/(T lhs, integer rhs)
     {
         if (infinite_divmod_operand<false>(lhs))
@@ -2981,19 +2842,19 @@ public:
         return integer(lhs) / rhs;
     } // LCOV_EXCL_LINE
 
-    template <typename T, typename std::enable_if<detail::is_integral<T>::value, int>::type = 0>
+    template <typename T, detail::enable_integral<T> = 0>
     friend GINT_HIDDEN_VISIBILITY integer operator%(scalar_mod_dividend lhs, T rhs)
     {
         return Division::remainder(lhs, rhs);
     }
 
-    template <typename T, typename std::enable_if<detail::is_integral<T>::value, int>::type = 0>
+    template <typename T, detail::enable_integral<T> = 0>
     friend GINT_HIDDEN_VISIBILITY integer operator%(T lhs, integer rhs)
     {
         return Division::template reverse_scalar<true>(lhs, rhs);
     }
 
-    template <typename T, typename std::enable_if<std::is_floating_point<T>::value, int>::type = 0>
+    template <typename T, detail::enable_float<T> = 0>
     friend GINT_HIDDEN_VISIBILITY integer operator%(integer lhs, T rhs)
     {
         if (infinite_divmod_operand<true>(rhs))
@@ -3003,7 +2864,7 @@ public:
         return lhs % div;
     }
 
-    template <typename T, typename std::enable_if<std::is_floating_point<T>::value, int>::type = 0>
+    template <typename T, detail::enable_float<T> = 0>
     friend GINT_HIDDEN_VISIBILITY integer operator%(T lhs, integer rhs)
     {
         if (infinite_divmod_operand<true>(lhs))
@@ -3018,25 +2879,25 @@ public:
 
     friend constexpr bool operator!=(const integer & lhs, const integer & rhs) noexcept { return !(lhs == rhs); }
 
-    template <typename T, typename std::enable_if<detail::is_integral<T>::value, int>::type = 0>
+    template <typename T, detail::enable_integral<T> = 0>
     friend constexpr bool operator==(const integer & lhs, T rhs) noexcept
     {
         return equal_scalar(lhs, lhs.storage_, rhs);
     }
 
-    template <typename T, typename std::enable_if<detail::is_integral<T>::value, int>::type = 0>
+    template <typename T, detail::enable_scalar<T> = 0>
     friend constexpr bool operator==(T lhs, const integer & rhs) noexcept
     {
         return rhs == lhs;
     }
 
-    template <typename T, typename std::enable_if<detail::is_integral<T>::value, int>::type = 0>
+    template <typename T, detail::enable_scalar<T> = 0>
     friend constexpr bool operator!=(const integer & lhs, T rhs) noexcept
     {
         return !(lhs == rhs);
     }
 
-    template <typename T, typename std::enable_if<detail::is_integral<T>::value, int>::type = 0>
+    template <typename T, detail::enable_scalar<T> = 0>
     friend constexpr bool operator!=(T lhs, const integer & rhs) noexcept
     {
         return !(lhs == rhs);
@@ -3096,28 +2957,10 @@ public:
         return has_any_bit_below(lhs_abs, shift) ? 1 : 0;
     }
 
-    template <typename T, typename std::enable_if<std::is_floating_point<T>::value, int>::type = 0>
+    template <typename T, detail::enable_float<T> = 0>
     friend bool operator==(const integer & lhs, T rhs) noexcept
     {
         return compare_with_float(lhs, rhs) == float_order::equal;
-    }
-
-    template <typename T, typename std::enable_if<std::is_floating_point<T>::value, int>::type = 0>
-    friend bool operator==(T lhs, const integer & rhs) noexcept
-    {
-        return rhs == lhs;
-    }
-
-    template <typename T, typename std::enable_if<std::is_floating_point<T>::value, int>::type = 0>
-    friend bool operator!=(const integer & lhs, T rhs) noexcept
-    {
-        return compare_with_float(lhs, rhs) != float_order::equal;
-    }
-
-    template <typename T, typename std::enable_if<std::is_floating_point<T>::value, int>::type = 0>
-    friend bool operator!=(T lhs, const integer & rhs) noexcept
-    {
-        return rhs != lhs;
     }
 
     GINT_CONSTEXPR14 friend bool operator<(const integer & lhs, const integer & rhs) noexcept
@@ -3131,99 +2974,93 @@ public:
 
     GINT_CONSTEXPR14 friend bool operator>=(const integer & lhs, const integer & rhs) noexcept { return !(lhs < rhs); }
 
-    template <typename T, typename std::enable_if<detail::is_integral<T>::value, int>::type = 0>
+    template <typename T, detail::enable_integral<T> = 0>
     friend GINT_CONSTEXPR14 bool operator<(const integer & lhs, T rhs) noexcept
     {
         return less_scalar<false>(lhs, lhs.storage_, rhs);
     }
 
-    template <typename T, typename std::enable_if<detail::is_integral<T>::value, int>::type = 0>
+    template <typename T, detail::enable_integral<T> = 0>
     friend GINT_CONSTEXPR14 bool operator<(T lhs, const integer & rhs) noexcept
     {
         return less_scalar<true>(rhs, rhs.storage_, lhs);
     }
 
-    template <typename T, typename std::enable_if<detail::is_integral<T>::value, int>::type = 0>
+    template <typename T, detail::enable_integral<T> = 0>
     friend GINT_CONSTEXPR14 bool operator>(const integer & lhs, T rhs) noexcept
     {
         return rhs < lhs;
     }
 
-    template <typename T, typename std::enable_if<detail::is_integral<T>::value, int>::type = 0>
+    template <typename T, detail::enable_scalar<T> = 0>
     friend GINT_CONSTEXPR14 bool operator>(T lhs, const integer & rhs) noexcept
     {
         return rhs < lhs;
     }
 
-    template <typename T, typename std::enable_if<detail::is_integral<T>::value, int>::type = 0>
+    template <typename T, detail::enable_integral<T> = 0>
     friend GINT_CONSTEXPR14 bool operator<=(const integer & lhs, T rhs) noexcept
     {
         return !(rhs < lhs);
     }
 
-    template <typename T, typename std::enable_if<detail::is_integral<T>::value, int>::type = 0>
+    template <typename T, detail::enable_integral<T> = 0>
     friend GINT_CONSTEXPR14 bool operator<=(T lhs, const integer & rhs) noexcept
     {
         return !(rhs < lhs);
     }
 
-    template <typename T, typename std::enable_if<detail::is_integral<T>::value, int>::type = 0>
+    template <typename T, detail::enable_integral<T> = 0>
     friend GINT_CONSTEXPR14 bool operator>=(const integer & lhs, T rhs) noexcept
     {
         return !(lhs < rhs);
     }
 
-    template <typename T, typename std::enable_if<detail::is_integral<T>::value, int>::type = 0>
+    template <typename T, detail::enable_integral<T> = 0>
     friend GINT_CONSTEXPR14 bool operator>=(T lhs, const integer & rhs) noexcept
     {
         return !(lhs < rhs);
     }
 
-    template <typename T, typename std::enable_if<std::is_floating_point<T>::value, int>::type = 0>
+    template <typename T, detail::enable_float<T> = 0>
     friend GINT_FORCE_INLINE bool operator<(const integer & lhs, T rhs) noexcept
     {
         return compare_with_float(lhs, rhs) == float_order::less;
     }
 
-    template <typename T, typename std::enable_if<std::is_floating_point<T>::value, int>::type = 0>
+    template <typename T, detail::enable_float<T> = 0>
     friend bool operator<(T lhs, const integer & rhs) noexcept
     {
         return rhs > lhs;
     }
 
-    template <typename T, typename std::enable_if<std::is_floating_point<T>::value, int>::type = 0>
+    template <typename T, detail::enable_float<T> = 0>
     friend bool operator>(const integer & lhs, T rhs) noexcept
     {
         return compare_with_float(lhs, rhs) == float_order::greater;
     }
 
-    template <typename T, typename std::enable_if<std::is_floating_point<T>::value, int>::type = 0>
-    friend bool operator>(T lhs, const integer & rhs) noexcept
-    {
-        return rhs < lhs;
-    }
-
-    template <typename T, typename std::enable_if<std::is_floating_point<T>::value, int>::type = 0>
+    template <typename T, detail::enable_float<T> = 0>
     friend bool operator<=(const integer & lhs, T rhs) noexcept
     {
         const float_order order = compare_with_float(lhs, rhs);
         return order == float_order::less || order == float_order::equal;
     }
 
-    template <typename T, typename std::enable_if<std::is_floating_point<T>::value, int>::type = 0>
+    template <typename T, detail::enable_float<T> = 0>
     friend bool operator<=(T lhs, const integer & rhs) noexcept
     {
         return rhs >= lhs;
     }
 
-    template <typename T, typename std::enable_if<std::is_floating_point<T>::value, int>::type = 0>
+    template <typename T, detail::enable_float<T> = 0>
     friend bool operator>=(const integer & lhs, T rhs) noexcept
     {
         const float_order order = compare_with_float(lhs, rhs);
         return order == float_order::greater || order == float_order::equal;
     }
 
-    template <typename T, typename std::enable_if<std::is_floating_point<T>::value, int>::type = 0>
+    template <typename T, detail::enable_float<T> = 0>
     friend bool operator>=(T lhs, const integer & rhs) noexcept
     {
         return rhs <= lhs;
@@ -3896,8 +3733,7 @@ private:
     template <typename T>
     static constexpr bool needs_unsigned_signed_promotion(T value) noexcept
     {
-        return std::is_same<Signed, signed>::value && detail::is_unsigned<T>::value && Bits < 256
-            && static_cast<unsigned __int128>(value) >= detail::signed_promotion_limit<Bits>::value();
+        return is_signed && detail::is_unsigned<T>::value && Bits < 256 && (u128(value) >> (Bits < 256 ? Bits - 1 : 0)) != 0;
     }
 
     static GINT_FORCE_INLINE void negate_in_place(integer & v) noexcept { negate_in_place(v.storage_); }

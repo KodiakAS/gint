@@ -343,13 +343,13 @@ public:
         return *this = integer(other);
     }
 
-    template <typename T, typename std::enable_if<detail::is_integral<T>::value, int>::type = 0>
+    template <typename T, detail::enable_integral<T> = 0>
     constexpr integer(T value) noexcept
         : storage_(value)
     {
     }
 
-    template <typename T, typename std::enable_if<std::is_floating_point<T>::value, int>::type = 0>
+    template <typename T, detail::enable_float<T> = 0>
     integer(T v) noexcept
     {
         assign_float(v);
@@ -417,33 +417,25 @@ private:
 
 public:
     // Assignment operators
-    template <typename T, typename std::enable_if<detail::is_integral<T>::value, int>::type = 0>
+    template <typename T, detail::enable_integral<T> = 0>
     GINT_CONSTEXPR14 integer & operator=(T v) noexcept
     {
         return *this = integer(v);
     }
 
-    template <typename T, typename std::enable_if<std::is_floating_point<T>::value, int>::type = 0>
+    template <typename T, detail::enable_float<T> = 0>
     integer & operator=(T v) noexcept
     {
         assign_float(v);
         return *this;
     }
 
-    integer & operator=(const std::string & text)
-    {
-        *this = from_string<Bits, Signed>(text);
-        return *this;
-    }
+    integer & operator=(const std::string & text) { return *this = from_string<Bits, Signed>(text); }
 
-    integer & operator=(const char * text)
-    {
-        *this = from_string<Bits, Signed>(text);
-        return *this;
-    }
+    integer & operator=(const char * text) { return *this = from_string<Bits, Signed>(text); }
 
     // Conversion operators
-    template <typename T, typename std::enable_if<detail::is_integral<T>::value, int>::type = 0>
+    template <typename T, detail::enable_integral<T> = 0>
     GINT_CONSTEXPR14 explicit operator T() const noexcept
     {
         return integral_cast<T>(storage_);
@@ -485,7 +477,7 @@ public:
 
     GINT_FORCE_INLINE GINT_HIDDEN_VISIBILITY integer & operator/=(const integer & rhs) { return *this = *this / rhs; }
 
-    template <typename T, typename std::enable_if<detail::is_integral<T>::value || std::is_floating_point<T>::value, int>::type = 0>
+    template <typename T, detail::enable_scalar<T> = 0>
     GINT_FORCE_INLINE GINT_HIDDEN_VISIBILITY integer & operator/=(T rhs)
     {
         return *this = *this / rhs;
@@ -493,7 +485,7 @@ public:
 
     GINT_FORCE_INLINE GINT_HIDDEN_VISIBILITY integer & operator%=(const integer & rhs) { return *this = *this % rhs; }
 
-    template <typename T, typename std::enable_if<detail::is_integral<T>::value || std::is_floating_point<T>::value, int>::type = 0>
+    template <typename T, detail::enable_scalar<T> = 0>
     GINT_FORCE_INLINE GINT_HIDDEN_VISIBILITY integer & operator%=(T rhs)
     {
         return *this = *this % rhs;
@@ -511,14 +503,14 @@ public:
     // - Non-positive shift amounts are a no-op by design (avoids UB).
     // - Right shift is arithmetic for signed integers (sign-propagating),
     //   and logical (zero-fill) for unsigned.
-    template <typename T, typename std::enable_if<detail::is_integral<T>::value, int>::type = 0>
+    template <typename T, detail::enable_integral<T> = 0>
     GINT_CONSTEXPR14 GINT_FORCE_INLINE integer & operator<<=(T n) noexcept
     {
         shift_assign<false>(storage_, n);
         return *this;
     }
 
-    template <typename T, typename std::enable_if<detail::is_integral<T>::value, int>::type = 0>
+    template <typename T, detail::enable_integral<T> = 0>
     GINT_CONSTEXPR14 GINT_FORCE_INLINE integer & operator>>=(T n) noexcept
     {
         shift_assign<true>(storage_, n);
@@ -1016,13 +1008,13 @@ public:
 
     GINT_CONSTEXPR14 friend GINT_FORCE_INLINE integer operator+(limb_type lhs, const integer & rhs) noexcept { return rhs + lhs; }
 
-    template <typename T, typename std::enable_if<detail::is_integral<T>::value || std::is_floating_point<T>::value, int>::type = 0>
+    template <typename T, detail::enable_scalar<T> = 0>
     friend GINT_CONSTEXPR14 integer operator+(const integer & lhs, T rhs) noexcept
     {
         return lhs + integer(rhs);
     }
 
-    template <typename T, typename std::enable_if<detail::is_integral<T>::value || std::is_floating_point<T>::value, int>::type = 0>
+    template <typename T, detail::enable_scalar<T> = 0>
     friend GINT_CONSTEXPR14 integer operator+(T lhs, const integer & rhs) noexcept
     {
         return rhs + lhs;
@@ -1038,13 +1030,13 @@ public:
         return scalar_add_sub<true>(lhs.storage_, rhs);
     }
 
-    template <typename T, typename std::enable_if<detail::is_integral<T>::value || std::is_floating_point<T>::value, int>::type = 0>
+    template <typename T, detail::enable_scalar<T> = 0>
     friend GINT_CONSTEXPR14 integer operator-(const integer & lhs, T rhs) noexcept
     {
         return lhs - integer(rhs);
     }
 
-    template <typename T, typename std::enable_if<detail::is_integral<T>::value || std::is_floating_point<T>::value, int>::type = 0>
+    template <typename T, detail::enable_scalar<T> = 0>
     friend GINT_CONSTEXPR14 integer operator-(T lhs, const integer & rhs) noexcept
     {
         return subtract_from(lhs, rhs, rhs.storage_);
@@ -1055,13 +1047,13 @@ public:
         return bitwise_value<detail::bitwise_op::bit_and>(lhs.storage_, rhs.storage_);
     }
 
-    template <typename T, typename std::enable_if<detail::is_integral<T>::value, int>::type = 0>
+    template <typename T, detail::enable_integral<T> = 0>
     GINT_CONSTEXPR14 friend integer operator&(const integer & lhs, T rhs) noexcept
     {
         return and_scalar(lhs, lhs.storage_, rhs);
     }
 
-    template <typename T, typename std::enable_if<detail::is_integral<T>::value, int>::type = 0>
+    template <typename T, detail::enable_integral<T> = 0>
     GINT_CONSTEXPR14 friend integer operator&(T lhs, const integer & rhs) noexcept
     {
         return rhs & lhs;
@@ -1072,13 +1064,13 @@ public:
         return bitwise_value<detail::bitwise_op::bit_or>(lhs.storage_, rhs.storage_);
     }
 
-    template <typename T, typename std::enable_if<detail::is_integral<T>::value, int>::type = 0>
+    template <typename T, detail::enable_integral<T> = 0>
     GINT_CONSTEXPR14 friend integer operator|(const integer & lhs, T rhs) noexcept
     {
         return lhs | integer(rhs);
     }
 
-    template <typename T, typename std::enable_if<detail::is_integral<T>::value, int>::type = 0>
+    template <typename T, detail::enable_integral<T> = 0>
     GINT_CONSTEXPR14 friend integer operator|(T lhs, const integer & rhs) noexcept
     {
         return rhs | lhs;
@@ -1089,13 +1081,13 @@ public:
         return bitwise_value<detail::bitwise_op::bit_xor>(lhs.storage_, rhs.storage_);
     }
 
-    template <typename T, typename std::enable_if<detail::is_integral<T>::value, int>::type = 0>
+    template <typename T, detail::enable_integral<T> = 0>
     GINT_CONSTEXPR14 friend integer operator^(const integer & lhs, T rhs) noexcept
     {
         return lhs ^ integer(rhs);
     }
 
-    template <typename T, typename std::enable_if<detail::is_integral<T>::value, int>::type = 0>
+    template <typename T, detail::enable_integral<T> = 0>
     GINT_CONSTEXPR14 friend integer operator^(T lhs, const integer & rhs) noexcept
     {
         return rhs ^ lhs;
@@ -1200,29 +1192,23 @@ public:
 
     friend integer operator*(limb_type lhs, integer rhs) noexcept { return rhs * lhs; }
 
-    template <typename T, typename std::enable_if<detail::is_integral<T>::value, int>::type = 0>
+    template <typename T, detail::enable_integral<T> = 0>
     friend GINT_FORCE_INLINE integer operator*(integer lhs, T rhs) noexcept
     {
         return lhs.multiply_scalar(lhs.storage_, rhs);
     }
 
-    template <typename T, typename std::enable_if<detail::is_integral<T>::value, int>::type = 0>
+    template <typename T, detail::enable_scalar<T> = 0>
     friend integer operator*(T lhs, integer rhs) noexcept
     {
         return rhs * lhs;
     }
 
-    template <typename T, typename std::enable_if<std::is_floating_point<T>::value, int>::type = 0>
+    template <typename T, detail::enable_float<T> = 0>
     friend integer operator*(integer lhs, T rhs) noexcept
     {
         lhs *= integer(rhs);
         return lhs;
-    }
-
-    template <typename T, typename std::enable_if<std::is_floating_point<T>::value, int>::type = 0>
-    friend integer operator*(T lhs, integer rhs) noexcept
-    {
-        return rhs * lhs;
     }
 
     friend GINT_HIDDEN_VISIBILITY GINT_FORCE_INLINE integer operator/(inline_dividend lhs, const integer & rhs)
@@ -1351,19 +1337,19 @@ public:
         return Division::template reverse_scalar<true>(lhs, rhs);
     }
 
-    template <typename T, typename std::enable_if<detail::is_integral<T>::value, int>::type = 0>
+    template <typename T, detail::enable_integral<T> = 0>
     friend GINT_HIDDEN_VISIBILITY integer operator/(integer lhs, T rhs)
     {
         return Division::divide(lhs, rhs);
     }
 
-    template <typename T, typename std::enable_if<detail::is_integral<T>::value, int>::type = 0>
+    template <typename T, detail::enable_integral<T> = 0>
     friend GINT_HIDDEN_VISIBILITY integer operator/(T lhs, integer rhs)
     {
         return Division::template reverse_scalar<false>(lhs, rhs);
     }
 
-    template <typename T, typename std::enable_if<std::is_floating_point<T>::value, int>::type = 0>
+    template <typename T, detail::enable_float<T> = 0>
     friend GINT_HIDDEN_VISIBILITY integer operator/(integer lhs, T rhs)
     {
         if (infinite_divmod_operand<false>(rhs))
@@ -1373,7 +1359,7 @@ public:
         return lhs / div;
     }
 
-    template <typename T, typename std::enable_if<std::is_floating_point<T>::value, int>::type = 0>
+    template <typename T, detail::enable_float<T> = 0>
     friend GINT_HIDDEN_VISIBILITY integer operator/(T lhs, integer rhs)
     {
         if (infinite_divmod_operand<false>(lhs))
@@ -1382,19 +1368,19 @@ public:
         return integer(lhs) / rhs;
     } // LCOV_EXCL_LINE
 
-    template <typename T, typename std::enable_if<detail::is_integral<T>::value, int>::type = 0>
+    template <typename T, detail::enable_integral<T> = 0>
     friend GINT_HIDDEN_VISIBILITY integer operator%(scalar_mod_dividend lhs, T rhs)
     {
         return Division::remainder(lhs, rhs);
     }
 
-    template <typename T, typename std::enable_if<detail::is_integral<T>::value, int>::type = 0>
+    template <typename T, detail::enable_integral<T> = 0>
     friend GINT_HIDDEN_VISIBILITY integer operator%(T lhs, integer rhs)
     {
         return Division::template reverse_scalar<true>(lhs, rhs);
     }
 
-    template <typename T, typename std::enable_if<std::is_floating_point<T>::value, int>::type = 0>
+    template <typename T, detail::enable_float<T> = 0>
     friend GINT_HIDDEN_VISIBILITY integer operator%(integer lhs, T rhs)
     {
         if (infinite_divmod_operand<true>(rhs))
@@ -1404,7 +1390,7 @@ public:
         return lhs % div;
     }
 
-    template <typename T, typename std::enable_if<std::is_floating_point<T>::value, int>::type = 0>
+    template <typename T, detail::enable_float<T> = 0>
     friend GINT_HIDDEN_VISIBILITY integer operator%(T lhs, integer rhs)
     {
         if (infinite_divmod_operand<true>(lhs))
@@ -1419,25 +1405,25 @@ public:
 
     friend constexpr bool operator!=(const integer & lhs, const integer & rhs) noexcept { return !(lhs == rhs); }
 
-    template <typename T, typename std::enable_if<detail::is_integral<T>::value, int>::type = 0>
+    template <typename T, detail::enable_integral<T> = 0>
     friend constexpr bool operator==(const integer & lhs, T rhs) noexcept
     {
         return equal_scalar(lhs, lhs.storage_, rhs);
     }
 
-    template <typename T, typename std::enable_if<detail::is_integral<T>::value, int>::type = 0>
+    template <typename T, detail::enable_scalar<T> = 0>
     friend constexpr bool operator==(T lhs, const integer & rhs) noexcept
     {
         return rhs == lhs;
     }
 
-    template <typename T, typename std::enable_if<detail::is_integral<T>::value, int>::type = 0>
+    template <typename T, detail::enable_scalar<T> = 0>
     friend constexpr bool operator!=(const integer & lhs, T rhs) noexcept
     {
         return !(lhs == rhs);
     }
 
-    template <typename T, typename std::enable_if<detail::is_integral<T>::value, int>::type = 0>
+    template <typename T, detail::enable_scalar<T> = 0>
     friend constexpr bool operator!=(T lhs, const integer & rhs) noexcept
     {
         return !(lhs == rhs);
@@ -1497,28 +1483,10 @@ public:
         return has_any_bit_below(lhs_abs, shift) ? 1 : 0;
     }
 
-    template <typename T, typename std::enable_if<std::is_floating_point<T>::value, int>::type = 0>
+    template <typename T, detail::enable_float<T> = 0>
     friend bool operator==(const integer & lhs, T rhs) noexcept
     {
         return compare_with_float(lhs, rhs) == float_order::equal;
-    }
-
-    template <typename T, typename std::enable_if<std::is_floating_point<T>::value, int>::type = 0>
-    friend bool operator==(T lhs, const integer & rhs) noexcept
-    {
-        return rhs == lhs;
-    }
-
-    template <typename T, typename std::enable_if<std::is_floating_point<T>::value, int>::type = 0>
-    friend bool operator!=(const integer & lhs, T rhs) noexcept
-    {
-        return compare_with_float(lhs, rhs) != float_order::equal;
-    }
-
-    template <typename T, typename std::enable_if<std::is_floating_point<T>::value, int>::type = 0>
-    friend bool operator!=(T lhs, const integer & rhs) noexcept
-    {
-        return rhs != lhs;
     }
 
     GINT_CONSTEXPR14 friend bool operator<(const integer & lhs, const integer & rhs) noexcept
@@ -1532,99 +1500,93 @@ public:
 
     GINT_CONSTEXPR14 friend bool operator>=(const integer & lhs, const integer & rhs) noexcept { return !(lhs < rhs); }
 
-    template <typename T, typename std::enable_if<detail::is_integral<T>::value, int>::type = 0>
+    template <typename T, detail::enable_integral<T> = 0>
     friend GINT_CONSTEXPR14 bool operator<(const integer & lhs, T rhs) noexcept
     {
         return less_scalar<false>(lhs, lhs.storage_, rhs);
     }
 
-    template <typename T, typename std::enable_if<detail::is_integral<T>::value, int>::type = 0>
+    template <typename T, detail::enable_integral<T> = 0>
     friend GINT_CONSTEXPR14 bool operator<(T lhs, const integer & rhs) noexcept
     {
         return less_scalar<true>(rhs, rhs.storage_, lhs);
     }
 
-    template <typename T, typename std::enable_if<detail::is_integral<T>::value, int>::type = 0>
+    template <typename T, detail::enable_integral<T> = 0>
     friend GINT_CONSTEXPR14 bool operator>(const integer & lhs, T rhs) noexcept
     {
         return rhs < lhs;
     }
 
-    template <typename T, typename std::enable_if<detail::is_integral<T>::value, int>::type = 0>
+    template <typename T, detail::enable_scalar<T> = 0>
     friend GINT_CONSTEXPR14 bool operator>(T lhs, const integer & rhs) noexcept
     {
         return rhs < lhs;
     }
 
-    template <typename T, typename std::enable_if<detail::is_integral<T>::value, int>::type = 0>
+    template <typename T, detail::enable_integral<T> = 0>
     friend GINT_CONSTEXPR14 bool operator<=(const integer & lhs, T rhs) noexcept
     {
         return !(rhs < lhs);
     }
 
-    template <typename T, typename std::enable_if<detail::is_integral<T>::value, int>::type = 0>
+    template <typename T, detail::enable_integral<T> = 0>
     friend GINT_CONSTEXPR14 bool operator<=(T lhs, const integer & rhs) noexcept
     {
         return !(rhs < lhs);
     }
 
-    template <typename T, typename std::enable_if<detail::is_integral<T>::value, int>::type = 0>
+    template <typename T, detail::enable_integral<T> = 0>
     friend GINT_CONSTEXPR14 bool operator>=(const integer & lhs, T rhs) noexcept
     {
         return !(lhs < rhs);
     }
 
-    template <typename T, typename std::enable_if<detail::is_integral<T>::value, int>::type = 0>
+    template <typename T, detail::enable_integral<T> = 0>
     friend GINT_CONSTEXPR14 bool operator>=(T lhs, const integer & rhs) noexcept
     {
         return !(lhs < rhs);
     }
 
-    template <typename T, typename std::enable_if<std::is_floating_point<T>::value, int>::type = 0>
+    template <typename T, detail::enable_float<T> = 0>
     friend GINT_FORCE_INLINE bool operator<(const integer & lhs, T rhs) noexcept
     {
         return compare_with_float(lhs, rhs) == float_order::less;
     }
 
-    template <typename T, typename std::enable_if<std::is_floating_point<T>::value, int>::type = 0>
+    template <typename T, detail::enable_float<T> = 0>
     friend bool operator<(T lhs, const integer & rhs) noexcept
     {
         return rhs > lhs;
     }
 
-    template <typename T, typename std::enable_if<std::is_floating_point<T>::value, int>::type = 0>
+    template <typename T, detail::enable_float<T> = 0>
     friend bool operator>(const integer & lhs, T rhs) noexcept
     {
         return compare_with_float(lhs, rhs) == float_order::greater;
     }
 
-    template <typename T, typename std::enable_if<std::is_floating_point<T>::value, int>::type = 0>
-    friend bool operator>(T lhs, const integer & rhs) noexcept
-    {
-        return rhs < lhs;
-    }
-
-    template <typename T, typename std::enable_if<std::is_floating_point<T>::value, int>::type = 0>
+    template <typename T, detail::enable_float<T> = 0>
     friend bool operator<=(const integer & lhs, T rhs) noexcept
     {
         const float_order order = compare_with_float(lhs, rhs);
         return order == float_order::less || order == float_order::equal;
     }
 
-    template <typename T, typename std::enable_if<std::is_floating_point<T>::value, int>::type = 0>
+    template <typename T, detail::enable_float<T> = 0>
     friend bool operator<=(T lhs, const integer & rhs) noexcept
     {
         return rhs >= lhs;
     }
 
-    template <typename T, typename std::enable_if<std::is_floating_point<T>::value, int>::type = 0>
+    template <typename T, detail::enable_float<T> = 0>
     friend bool operator>=(const integer & lhs, T rhs) noexcept
     {
         const float_order order = compare_with_float(lhs, rhs);
         return order == float_order::greater || order == float_order::equal;
     }
 
-    template <typename T, typename std::enable_if<std::is_floating_point<T>::value, int>::type = 0>
+    template <typename T, detail::enable_float<T> = 0>
     friend bool operator>=(T lhs, const integer & rhs) noexcept
     {
         return rhs <= lhs;
@@ -2297,8 +2259,7 @@ private:
     template <typename T>
     static constexpr bool needs_unsigned_signed_promotion(T value) noexcept
     {
-        return std::is_same<Signed, signed>::value && detail::is_unsigned<T>::value && Bits < 256
-            && static_cast<unsigned __int128>(value) >= detail::signed_promotion_limit<Bits>::value();
+        return is_signed && detail::is_unsigned<T>::value && Bits < 256 && (u128(value) >> (Bits < 256 ? Bits - 1 : 0)) != 0;
     }
 
     static GINT_FORCE_INLINE void negate_in_place(integer & v) noexcept { negate_in_place(v.storage_); }
