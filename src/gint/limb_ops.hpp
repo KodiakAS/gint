@@ -126,47 +126,32 @@ struct is_unsigned<unsigned __int128> : std::true_type
 {
 };
 
-constexpr unsigned __int128 load_u128(const uint64_t * data) noexcept
-{
-    return (static_cast<unsigned __int128>(data[1]) << 64) | data[0];
-}
-
 GINT_CONSTEXPR14 GINT_FORCE_INLINE void store_u128(uint64_t * data, unsigned __int128 value) noexcept
 {
     data[0] = static_cast<uint64_t>(value);
     data[1] = static_cast<uint64_t>(value >> 64);
 }
 
-template <size_t I>
-struct limbs_equal
+template <size_t L>
+struct limb_difference
 {
-    template <typename Int>
-    static constexpr bool eval(const Int & lhs, const Int & rhs) noexcept
+    template <typename Storage>
+    static constexpr uint64_t eval(const Storage & lhs, const Storage & rhs) noexcept
     {
-        return lhs.data_[I] == rhs.data_[I] && limbs_equal<I - 1>::eval(lhs, rhs);
+        return (lhs.words[L - 1] ^ rhs.words[L - 1]) | limb_difference<L - 1>::eval(lhs, rhs);
     }
 };
 
 template <>
-struct limbs_equal<0>
+struct limb_difference<0>
 {
-    template <typename Int>
-    static constexpr bool eval(const Int & lhs, const Int & rhs) noexcept
+    template <typename Storage>
+    static constexpr uint64_t eval(const Storage &, const Storage &) noexcept
     {
-        return lhs.data_[0] == rhs.data_[0];
+        return 0;
     }
 };
 
-GINT_FORCE_INLINE bool limbs_equal_runtime_1024(const uint64_t * lhs, const uint64_t * rhs) noexcept
-{
-    if (lhs[15] != rhs[15])
-        return false;
-
-    uint64_t difference = 0;
-    for (size_t i = 0; i < 15; ++i)
-        difference |= lhs[i] ^ rhs[i];
-    return difference == 0;
-}
 // Compute the high 128 bits of a 128x128->256 multiplication using
 // 64x64 partial products. Inlines well on GCC/Clang and maps to umulh
 // on AArch64 and efficient MUL+SHRD sequences on x86_64.
@@ -312,12 +297,6 @@ GINT_FORCE_INLINE void add_limbs_copy_runtime<1>(uint64_t * dst, const uint64_t 
 }
 
 template <>
-GINT_FORCE_INLINE void add_limbs_copy_runtime<2>(uint64_t * dst, const uint64_t * lhs, const uint64_t * rhs) noexcept
-{
-    store_u128(dst, load_u128(lhs) + load_u128(rhs));
-}
-
-template <>
 GINT_FORCE_INLINE void add_limbs_copy_runtime<4>(uint64_t * dst, const uint64_t * lhs, const uint64_t * rhs) noexcept
 {
 #if GINT_DETAIL_X86_64_CLANG && GINT_DETAIL_X86_64_CARRY_INTRINSICS
@@ -335,19 +314,19 @@ GINT_FORCE_INLINE void add_limbs_copy_runtime<4>(uint64_t * dst, const uint64_t 
     dst[3] = static_cast<uint64_t>(r3);
     return;
 #elif GINT_ARCH_AARCH64 && GINT_ENABLE_AARCH64_LIMB_ASM
-    asm volatile("ldp x8, x9, [%[lhs]]\n\t"
-                 "ldp x10, x11, [%[lhs], #16]\n\t"
-                 "ldp x12, x13, [%[rhs]]\n\t"
-                 "ldp x14, x15, [%[rhs], #16]\n\t"
-                 "adds x8, x8, x12\n\t"
-                 "adcs x9, x9, x13\n\t"
-                 "adcs x10, x10, x14\n\t"
-                 "adc  x11, x11, x15\n\t"
-                 "stp x8, x9, [%[dst]]\n\t"
-                 "stp x10, x11, [%[dst], #16]"
-                 :
-                 : [dst] "r"(dst), [lhs] "r"(lhs), [rhs] "r"(rhs)
-                 : "x8", "x9", "x10", "x11", "x12", "x13", "x14", "x15", "cc", "memory");
+    __asm__ __volatile__("ldp x8, x9, [%[lhs]]\n\t"
+                         "ldp x10, x11, [%[lhs], #16]\n\t"
+                         "ldp x12, x13, [%[rhs]]\n\t"
+                         "ldp x14, x15, [%[rhs], #16]\n\t"
+                         "adds x8, x8, x12\n\t"
+                         "adcs x9, x9, x13\n\t"
+                         "adcs x10, x10, x14\n\t"
+                         "adc  x11, x11, x15\n\t"
+                         "stp x8, x9, [%[dst]]\n\t"
+                         "stp x10, x11, [%[dst], #16]"
+                         :
+                         : [dst] "r"(dst), [lhs] "r"(lhs), [rhs] "r"(rhs)
+                         : "x8", "x9", "x10", "x11", "x12", "x13", "x14", "x15", "cc", "memory");
     return;
 #endif
     using u128 = unsigned __int128;
@@ -401,12 +380,6 @@ GINT_FORCE_INLINE void sub_limbs_copy_runtime(uint64_t * dst, const uint64_t * l
 }
 
 template <>
-GINT_FORCE_INLINE void sub_limbs_copy_runtime<2>(uint64_t * dst, const uint64_t * lhs, const uint64_t * rhs) noexcept
-{
-    store_u128(dst, load_u128(lhs) - load_u128(rhs));
-}
-
-template <>
 GINT_FORCE_INLINE void sub_limbs_copy_runtime<4>(uint64_t * dst, const uint64_t * lhs, const uint64_t * rhs) noexcept
 {
 #if GINT_DETAIL_X86_64_CARRY_INTRINSICS
@@ -424,19 +397,19 @@ GINT_FORCE_INLINE void sub_limbs_copy_runtime<4>(uint64_t * dst, const uint64_t 
     dst[3] = static_cast<uint64_t>(r3);
     return;
 #elif GINT_ARCH_AARCH64 && GINT_ENABLE_AARCH64_LIMB_ASM
-    asm volatile("ldp x8, x9, [%[lhs]]\n\t"
-                 "ldp x10, x11, [%[lhs], #16]\n\t"
-                 "ldp x12, x13, [%[rhs]]\n\t"
-                 "ldp x14, x15, [%[rhs], #16]\n\t"
-                 "subs x8, x8, x12\n\t"
-                 "sbcs x9, x9, x13\n\t"
-                 "sbcs x10, x10, x14\n\t"
-                 "sbc  x11, x11, x15\n\t"
-                 "stp x8, x9, [%[dst]]\n\t"
-                 "stp x10, x11, [%[dst], #16]"
-                 :
-                 : [dst] "r"(dst), [lhs] "r"(lhs), [rhs] "r"(rhs)
-                 : "x8", "x9", "x10", "x11", "x12", "x13", "x14", "x15", "cc", "memory");
+    __asm__ __volatile__("ldp x8, x9, [%[lhs]]\n\t"
+                         "ldp x10, x11, [%[lhs], #16]\n\t"
+                         "ldp x12, x13, [%[rhs]]\n\t"
+                         "ldp x14, x15, [%[rhs], #16]\n\t"
+                         "subs x8, x8, x12\n\t"
+                         "sbcs x9, x9, x13\n\t"
+                         "sbcs x10, x10, x14\n\t"
+                         "sbc  x11, x11, x15\n\t"
+                         "stp x8, x9, [%[dst]]\n\t"
+                         "stp x10, x11, [%[dst], #16]"
+                         :
+                         : [dst] "r"(dst), [lhs] "r"(lhs), [rhs] "r"(rhs)
+                         : "x8", "x9", "x10", "x11", "x12", "x13", "x14", "x15", "cc", "memory");
     return;
 #endif
     using u128 = unsigned __int128;
@@ -480,14 +453,6 @@ bit_and_limbs(uint64_t * GINT_RESTRICT dst, const uint64_t * GINT_RESTRICT lhs, 
 
 template <>
 GINT_CONSTEXPR14 GINT_FORCE_INLINE void
-bit_and_limbs<2>(uint64_t * GINT_RESTRICT dst, const uint64_t * GINT_RESTRICT lhs, const uint64_t * GINT_RESTRICT rhs) noexcept
-{
-    dst[0] = lhs[0] & rhs[0];
-    dst[1] = lhs[1] & rhs[1];
-}
-
-template <>
-GINT_CONSTEXPR14 GINT_FORCE_INLINE void
 bit_and_limbs<4>(uint64_t * GINT_RESTRICT dst, const uint64_t * GINT_RESTRICT lhs, const uint64_t * GINT_RESTRICT rhs) noexcept
 {
     dst[0] = lhs[0] & rhs[0];
@@ -524,14 +489,6 @@ bit_xor_limbs(uint64_t * GINT_RESTRICT dst, const uint64_t * GINT_RESTRICT lhs, 
 
 template <>
 GINT_CONSTEXPR14 GINT_FORCE_INLINE void
-bit_xor_limbs<2>(uint64_t * GINT_RESTRICT dst, const uint64_t * GINT_RESTRICT lhs, const uint64_t * GINT_RESTRICT rhs) noexcept
-{
-    dst[0] = lhs[0] ^ rhs[0];
-    dst[1] = lhs[1] ^ rhs[1];
-}
-
-template <>
-GINT_CONSTEXPR14 GINT_FORCE_INLINE void
 bit_xor_limbs<4>(uint64_t * GINT_RESTRICT dst, const uint64_t * GINT_RESTRICT lhs, const uint64_t * GINT_RESTRICT rhs) noexcept
 {
     dst[0] = lhs[0] ^ rhs[0];
@@ -542,6 +499,7 @@ bit_xor_limbs<4>(uint64_t * GINT_RESTRICT dst, const uint64_t * GINT_RESTRICT lh
 
 enum class bitwise_op
 {
+    bit_not,
     bit_and,
     bit_or,
     bit_xor
@@ -609,22 +567,6 @@ mul_limbs4_by_2limb(uint64_t * GINT_RESTRICT res, const uint64_t * GINT_RESTRICT
         lo = addc64(lo, static_cast<uint64_t>(p21), c);
         res[3] = lo;
     }
-}
-
-GINT_CONSTEXPR14 GINT_FORCE_INLINE void
-sub_limbs4_by_limb(uint64_t * GINT_RESTRICT dst, const uint64_t * GINT_RESTRICT lhs, uint64_t rhs) noexcept
-{
-    const uint64_t r0 = lhs[0] - rhs;
-    uint64_t borrow = lhs[0] < rhs;
-    const uint64_t r1 = lhs[1] - borrow;
-    borrow = borrow && lhs[1] == 0;
-    const uint64_t r2 = lhs[2] - borrow;
-    borrow = borrow && lhs[2] == 0;
-    const uint64_t r3 = lhs[3] - borrow;
-    dst[0] = r0;
-    dst[1] = r1;
-    dst[2] = r2;
-    dst[3] = r3;
 }
 
 // The fixed chain writes every limb and also permits dst == lhs.
@@ -1079,12 +1021,6 @@ GINT_FORCE_INLINE void scalar_add_sub_runtime<16, true>(uint64_t * dst, const ui
 }
 #endif
 
-template <size_t L>
-constexpr bool use_limb_sub_for_small_rhs() noexcept
-{
-    return L == 4 && GINT_DETAIL_X86_64_GCC;
-}
-
 GINT_FORCE_INLINE
 bool mul_limbs4_try_small_operand(
     uint64_t * GINT_RESTRICT res, const uint64_t * GINT_RESTRICT lhs, const uint64_t * GINT_RESTRICT rhs) noexcept
@@ -1173,12 +1109,6 @@ GINT_FORCE_INLINE void mul_limbs(uint64_t * res, const uint64_t * lhs, const uin
             carry = cur >> 64;
         }
     }
-}
-
-template <>
-GINT_FORCE_INLINE void mul_limbs<2>(uint64_t * res, const uint64_t * lhs, const uint64_t * rhs) noexcept
-{
-    store_u128(res, load_u128(lhs) * load_u128(rhs));
 }
 
 GINT_FORCE_INLINE void
@@ -1319,13 +1249,6 @@ mul_limbs_result(uint64_t * GINT_RESTRICT res, const uint64_t * GINT_RESTRICT lh
 
 template <>
 GINT_FORCE_INLINE void
-mul_limbs_result<2>(uint64_t * GINT_RESTRICT res, const uint64_t * GINT_RESTRICT lhs, const uint64_t * GINT_RESTRICT rhs) noexcept
-{
-    mul_limbs<2>(res, lhs, rhs);
-}
-
-template <>
-GINT_FORCE_INLINE void
 mul_limbs_result<4>(uint64_t * GINT_RESTRICT res, const uint64_t * GINT_RESTRICT lhs, const uint64_t * GINT_RESTRICT rhs) noexcept
 {
     mul_limbs<4>(res, lhs, rhs);
@@ -1406,12 +1329,6 @@ inline void mul_limb(uint64_t * lhs, uint64_t rhs) noexcept
         lhs[i] = static_cast<uint64_t>(cur);
         carry = cur >> 64;
     }
-}
-
-template <>
-GINT_FORCE_INLINE void mul_limb<2>(uint64_t * lhs, uint64_t rhs) noexcept
-{
-    store_u128(lhs, load_u128(lhs) * rhs);
 }
 
 #if GINT_DETAIL_AARCH64_CLANG_CARRY_BUILTINS

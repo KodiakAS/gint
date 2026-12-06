@@ -1,6 +1,8 @@
 #include <gint/gint.h>
 #include <gtest/gtest.h>
 
+#include <type_traits>
+
 #if __cplusplus >= 201402L
 constexpr gint::UInt256 gint_constexpr_assignment_check()
 {
@@ -25,7 +27,17 @@ static_assert(gint_constexpr_integral_assignment_check(), "integral assignment m
 static_assert(gint::integer<256, unsigned>() == 0, "default unsigned integer should be zero");
 static_assert(gint::integer<256, signed>() == 0, "default signed integer should be zero");
 static_assert(sizeof(gint::integer<64, unsigned>) == 8, "integer<64> must occupy exactly 64 bits");
-static_assert(sizeof(gint::integer<128, unsigned>) == 16, "integer<128> must occupy exactly 128 bits");
+static_assert(sizeof(gint::Int128) == 16 && sizeof(gint::UInt128) == 16, "128-bit integers occupy exactly sixteen bytes");
+static_assert(alignof(gint::Int128) == 16 && alignof(gint::UInt128) == 16, "128-bit integers require sixteen-byte alignment");
+static_assert(std::is_standard_layout<gint::Int128>::value && std::is_standard_layout<gint::UInt128>::value, "128-bit standard layout");
+#if defined(__GNUC__) && !defined(__clang__) && __GNUC__ < 5
+static_assert(
+    __has_trivial_copy(gint::Int128) && __has_trivial_assign(gint::Int128) && __has_trivial_destructor(gint::Int128)
+        && __has_trivial_copy(gint::UInt128) && __has_trivial_assign(gint::UInt128) && __has_trivial_destructor(gint::UInt128),
+    "128-bit trivial copy operations and destructor");
+#else
+static_assert(std::is_trivially_copyable<gint::Int128>::value && std::is_trivially_copyable<gint::UInt128>::value, "128-bit trivial copy");
+#endif
 static_assert(sizeof(gint::integer<256, unsigned>) == 32, "integer<256> must occupy exactly 256 bits");
 static_assert(sizeof(gint::integer<512, unsigned>) == 64, "integer<512> must occupy exactly 512 bits");
 static_assert(sizeof(gint::integer<1024, unsigned>) == 128, "integer<1024> must occupy exactly 1024 bits");

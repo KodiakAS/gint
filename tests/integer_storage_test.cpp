@@ -13,8 +13,32 @@ Int from_words(const std::array<uint64_t, Int::limbs> & words)
 {
     Int result;
     for (size_t i = 0; i < Int::limbs; ++i)
-        Access<Int>::limb(result, i) = words[i];
+        Access<Int>::set_limb(result, i, words[i]);
     return result;
+}
+
+#if __cplusplus >= 201402L
+constexpr bool native_limb_updates()
+{
+    gint::Int128 value(-1);
+    Access<gint::Int128>::set_limb(value, 1, 4);
+    if (Access<gint::Int128>::limb(value, 0) != UINT64_MAX)
+        return false;
+    Access<gint::Int128>::set_limb(value, 0, 7);
+    return value == ((static_cast<unsigned __int128>(4) << 64) | 7);
+}
+static_assert(native_limb_updates(), "native limb writes preserve the other limb in C++14");
+#endif
+
+TEST(IntegerStorage, NativeLimbUpdatesPreserveOtherBits)
+{
+    const uint64_t low = UINT64_C(0x123456789abcdef0);
+    const uint64_t high = UINT64_C(0xfedcba9876543210);
+    gint::UInt128 value(low);
+    Access<gint::UInt128>::set_limb(value, 1, high);
+    EXPECT_EQ(Access<gint::UInt128>::limb(value, 0), low);
+    Access<gint::UInt128>::set_limb(value, 0, 8);
+    EXPECT_EQ(static_cast<unsigned __int128>(value), (static_cast<unsigned __int128>(high) << 64) | 8);
 }
 
 TEST(IntegerStorage, SmallDivisionOverwritesTheWholeOutput)
@@ -48,8 +72,8 @@ void check_small_division_used_limbs()
             Int expected;
             for (size_t i = 0; i < used; ++i)
             {
-                Access<Int>::limb(dividend, i) = divisor;
-                Access<Int>::limb(expected, i) = 1;
+                Access<Int>::set_limb(dividend, i, divisor);
+                Access<Int>::set_limb(expected, i, 1);
             }
             const Int original = dividend;
             Int quotient = ~Int(0);
@@ -76,7 +100,7 @@ TEST(IntegerStorage, FixedDivisorKernelsPreserveInputsAndInitializeOutputs)
     for (size_t divisor_limbs = 2; divisor_limbs <= 4; ++divisor_limbs)
     {
         Int divisor;
-        Access<Int>::limb(divisor, divisor_limbs - 1) = 3;
+        Access<Int>::set_limb(divisor, divisor_limbs - 1, 3);
         const Int original_divisor = divisor;
         Int quotient;
         if (divisor_limbs == 2)
@@ -86,7 +110,7 @@ TEST(IntegerStorage, FixedDivisorKernelsPreserveInputsAndInitializeOutputs)
         else
             quotient = Access<Int>::div_large_4(dividend, divisor);
         Int expected;
-        Access<Int>::limb(expected, 4 - divisor_limbs) = 2;
+        Access<Int>::set_limb(expected, 4 - divisor_limbs, 2);
         EXPECT_EQ(quotient, expected);
         EXPECT_EQ(Access<Int>::rem_large(dividend, divisor, divisor_limbs), Int(19));
         EXPECT_EQ(divisor, original_divisor);
@@ -98,15 +122,15 @@ TEST(IntegerStorage, GeneralDivisionHandlesWideAndShortDividends)
 {
     using Int = gint::integer<1024, unsigned>;
     Int dividend(19);
-    Access<Int>::limb(dividend, 15) = 6;
+    Access<Int>::set_limb(dividend, 15, 6);
     Int divisor;
-    Access<Int>::limb(divisor, 14) = 3;
+    Access<Int>::set_limb(divisor, 14, 3);
     Int expected;
-    Access<Int>::limb(expected, 1) = 2;
+    Access<Int>::set_limb(expected, 1, 2);
     EXPECT_EQ(Access<Int>::div_large(dividend, divisor, 15), expected);
     EXPECT_EQ(Access<Int>::rem_large(dividend, divisor, 15), Int(19));
 
-    Access<Int>::limb(dividend, 15) = 0;
+    Access<Int>::set_limb(dividend, 15, 0);
     EXPECT_EQ(Access<Int>::div_large(dividend, divisor, 15), Int(0));
     EXPECT_EQ(Access<Int>::rem_large(dividend, divisor, 15), dividend);
 }

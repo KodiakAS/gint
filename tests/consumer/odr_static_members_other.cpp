@@ -20,4 +20,14 @@ GINT_CONSUMER_NOINLINE const std::size_t * limbs_address_other()
     return &gint::Int256::limbs;
 }
 
+GINT_CONSUMER_NOINLINE gint::UInt128 pass_uint128_by_value(gint::UInt128 input, gint::Int128 delta)
+{
+    return input + gint::UInt128(delta);
+}
+
+GINT_CONSUMER_NOINLINE gint::Int128 pass_int128_by_value(gint::Int128 input, gint::UInt128 delta)
+{
+    return input + gint::Int128(delta);
+}
+
 #undef GINT_CONSUMER_NOINLINE

@@ -178,9 +178,9 @@ struct gint_integer_access<gint::integer<Bits, Signed>>
 {
     using access = gint::detail::integer_test_access<Bits, Signed>;
 
-    static uint64_t & limb(gint::integer<Bits, Signed> & value, size_t index) { return access::limb(value, index); }
+    static uint64_t limb(const gint::integer<Bits, Signed> & value, size_t index) { return access::limb(value, index); }
 
-    static const uint64_t & limb(const gint::integer<Bits, Signed> & value, size_t index) { return access::limb(value, index); }
+    static void set_limb(gint::integer<Bits, Signed> & value, size_t index, uint64_t word) { access::set_limb(value, index, word); }
 };
 
 template <typename Int, size_t LimbCount>
@@ -188,7 +188,7 @@ Int gint_from_reference(const reference_uint<LimbCount> & bits)
 {
     Int value = 0;
     for (size_t limb = 0; limb < LimbCount; ++limb)
-        gint_integer_access<Int>::limb(value, limb) = bits.limbs[limb];
+        gint_integer_access<Int>::set_limb(value, limb, bits.limbs[limb]);
     return value;
 }
 
@@ -201,7 +201,8 @@ UInt gint_from_input(const uint8_t * data, size_t size, size_t offset, size_t by
         uint8_t byte = input_byte(data, size, offset + i);
         if (clear_top_bit && i + 1 == byte_count)
             byte &= 0x7fu;
-        gint_integer_access<UInt>::limb(value, i / 8) |= uint64_t(byte) << ((i % 8) * 8);
+        gint_integer_access<UInt>::set_limb(
+            value, i / 8, gint_integer_access<UInt>::limb(value, i / 8) | (uint64_t(byte) << ((i % 8) * 8)));
     }
     return value;
 }

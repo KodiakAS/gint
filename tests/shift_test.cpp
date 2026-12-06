@@ -20,7 +20,7 @@ Int patterned_value(uint64_t salt)
         uint64_t limb = 0x9e3779b97f4a7c15ULL * static_cast<uint64_t>(i + 1);
         limb ^= salt + (static_cast<uint64_t>(i) << 32);
         limb ^= limb >> 29;
-        TestAccess<Int>::limb(value, i) = limb;
+        TestAccess<Int>::set_limb(value, i, limb);
     }
     return value;
 }
@@ -48,7 +48,7 @@ Int reference_left_shift(const Int & input, std::size_t shift)
                     part |= TestAccess<Int>::limb(input, src - 1) >> (64U - bit_shift);
             }
         }
-        TestAccess<Int>::limb(result, i) = part;
+        TestAccess<Int>::set_limb(result, i, part);
     }
     return result;
 }
@@ -64,7 +64,7 @@ Int reference_right_shift(const Int & input, std::size_t shift)
     if (shift >= Int::bits)
     {
         for (std::size_t i = 0; i < Int::limbs; ++i)
-            TestAccess<Int>::limb(result, i) = fill;
+            TestAccess<Int>::set_limb(result, i, fill);
         return result;
     }
 
@@ -86,7 +86,7 @@ Int reference_right_shift(const Int & input, std::size_t shift)
                     part |= fill << (64U - bit_shift);
             }
         }
-        TestAccess<Int>::limb(result, i) = part;
+        TestAccess<Int>::set_limb(result, i, part);
     }
     return result;
 }
@@ -104,7 +104,7 @@ void expect_shift_matches_reference(const Int & value)
 }
 
 template <typename Int, typename Count>
-void expect_int128_shifts(const Int & value, Count shift, std::size_t effective_shift)
+void expect_shift_operators(const Int & value, Count shift, std::size_t effective_shift)
 {
     SCOPED_TRACE(::testing::Message() << "shift=" << shift << ", value=" << gint::to_string(value));
     const Int left = reference_left_shift(value, effective_shift);
@@ -254,18 +254,18 @@ TEST(WideIntegerShift, Int128IntAndUnsignedShiftAmountsMatchReference)
 
     U128 unsigned_value = patterned_value<U128>(0xbadc0ffee0ddf00dULL);
     S128 signed_value = patterned_value<S128>(0x13579bdf2468ace0ULL);
-    TestAccess<S128>::limb(signed_value, S128::limbs - 1) |= uint64_t(1) << 63;
+    TestAccess<S128>::set_limb(signed_value, S128::limbs - 1, TestAccess<S128>::limb(signed_value, S128::limbs - 1) | (uint64_t(1) << 63));
 
     const int shifts[] = {-1, 0, 1, 63, 64, 65, 73, 127, 128, 192};
     for (const int shift : shifts)
     {
         const auto effective_shift = static_cast<unsigned>(shift < 0 ? 0 : shift);
-        expect_int128_shifts(unsigned_value, shift, effective_shift);
-        expect_int128_shifts(signed_value, shift, effective_shift);
+        expect_shift_operators(unsigned_value, shift, effective_shift);
+        expect_shift_operators(signed_value, shift, effective_shift);
         if (shift >= 0)
         {
-            expect_int128_shifts(unsigned_value, effective_shift, effective_shift);
-            expect_int128_shifts(signed_value, effective_shift, effective_shift);
+            expect_shift_operators(unsigned_value, effective_shift, effective_shift);
+            expect_shift_operators(signed_value, effective_shift, effective_shift);
         }
     }
 }
@@ -275,7 +275,7 @@ TEST(WideIntegerShift, Int128SizeTShiftAmountMatchesReference)
     using S128 = gint::integer<128, signed>;
 
     S128 signed_value = patterned_value<S128>(0x0f1e2d3c4b5a6978ULL);
-    TestAccess<S128>::limb(signed_value, S128::limbs - 1) |= uint64_t(1) << 63;
+    TestAccess<S128>::set_limb(signed_value, S128::limbs - 1, TestAccess<S128>::limb(signed_value, S128::limbs - 1) | (uint64_t(1) << 63));
 
     const std::size_t shifts[] = {0, 1, 63, 64, 65, 73, 127, 128, 192};
     for (std::size_t i = 0; i < sizeof(shifts) / sizeof(shifts[0]); ++i)
@@ -290,7 +290,7 @@ TEST(WideIntegerShift, LongShiftAmountMatchesReference)
     using S128 = gint::integer<128, signed>;
 
     S128 signed_value = patterned_value<S128>(0x1020304050607080ULL);
-    TestAccess<S128>::limb(signed_value, S128::limbs - 1) |= uint64_t(1) << 63;
+    TestAccess<S128>::set_limb(signed_value, S128::limbs - 1, TestAccess<S128>::limb(signed_value, S128::limbs - 1) | (uint64_t(1) << 63));
 
     const long shifts[] = {0, 1, 63, 64, 65, 127, 128};
     for (std::size_t i = 0; i < sizeof(shifts) / sizeof(shifts[0]); ++i)
@@ -329,6 +329,17 @@ TEST(WideIntegerShift, NativeLargeUnsignedShiftAmountsDoNotNarrow)
     signed_value = -8;
     signed_value >>= huge_unsigned;
     EXPECT_EQ(signed_value, S128(-1));
+}
+
+TEST(WideIntegerShift, Shift256WithSeparateAndAliasedStorage)
+{
+    const auto value = patterned_value<gint::UInt256>(0x123456789abcdef0ULL);
+    const auto negative = gint::Int256(value) | std::numeric_limits<gint::Int256>::min();
+    for (unsigned shift : {0u, 1u, 63u, 64u, 65u, 127u, 128u, 129u, 191u, 192u, 193u, 255u, 256u})
+    {
+        expect_shift_operators(value, shift, shift);
+        expect_shift_operators(negative, shift, shift);
+    }
 }
 
 TEST(WideIntegerShift, UInt256ExactWholeLimbRightShifts)
@@ -406,6 +417,35 @@ TEST(WideIntegerShift, GenericWideSignedRightShiftMatchesReference)
 {
     using S512 = gint::integer<512, signed>;
     S512 value = patterned_value<S512>(0x4242424242424242ULL);
-    TestAccess<S512>::limb(value, S512::limbs - 1) |= uint64_t(1) << 63;
+    TestAccess<S512>::set_limb(value, S512::limbs - 1, TestAccess<S512>::limb(value, S512::limbs - 1) | (uint64_t(1) << 63));
     expect_shift_matches_reference(value);
+}
+
+TEST(WideIntegerShift, Int128ClampsCountsBeforeNarrowing)
+{
+    using U128 = unsigned __int128;
+    using S128 = __int128;
+    const gint::UInt128 unsigned_value(U128(1) << 127);
+    const gint::Int128 signed_value(U128(1) << 127);
+    for (S128 count : {S128(INT32_MIN), S128(-1), S128(0), S128(1), S128(63), S128(64), S128(127), S128(128), S128(129), S128(1) << 64})
+    {
+        const auto clamped = static_cast<unsigned>(count < 0 ? 0 : count > 127 ? 127 : count);
+        const gint::UInt128 logical = count >= 128 ? 0 : (U128(1) << 127) >> clamped;
+        const gint::Int128 arithmetic = static_cast<S128>(U128(1) << 127) >> clamped;
+        const gint::UInt128 left = count >= 128 ? 0 : (U128(1) << 127) << clamped;
+        SCOPED_TRACE(testing::Message() << "count=" << gint::Int128(count));
+        EXPECT_EQ(unsigned_value >> count, logical);
+        EXPECT_EQ(signed_value >> count, arithmetic);
+        EXPECT_EQ(unsigned_value << count, left);
+        auto u = unsigned_value;
+        auto s = signed_value;
+        EXPECT_EQ(u >>= count, logical);
+        EXPECT_EQ(s >>= count, arithmetic);
+        u = unsigned_value;
+        EXPECT_EQ(u <<= count, left);
+    }
+    const U128 huge = (U128(1) << 100) | 1;
+    EXPECT_EQ(unsigned_value >> huge, 0);
+    EXPECT_EQ(signed_value >> huge, -1);
+    EXPECT_EQ(signed_value << huge, 0);
 }

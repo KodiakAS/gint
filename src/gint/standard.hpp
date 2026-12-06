@@ -111,7 +111,7 @@ struct hash<gint::integer<Bits, Signed>>
         size_t seed = 0;
         for (size_t i = 0; i < Int::limbs; ++i)
         {
-            const size_t h = std::hash<typename Int::limb_type>()(value.data_[i]);
+            const size_t h = std::hash<typename Int::limb_type>()(value.storage_.limb(i));
             seed ^= h + static_cast<size_t>(0x9e3779b97f4a7c15ULL) + (seed << 6) + (seed >> 2);
         }
         return seed;
