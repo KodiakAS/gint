@@ -7,7 +7,7 @@
 
 - **Benchmark**：只运行 gint，用于同环境回归比较。
 - **Comparison**：用相同场景比较 gint、ClickHouse wide integers 与
-  Boost.Multiprecision。
+  Boost.Multiprecision，或单独比较 128 位 gint 与原生 `__int128`。
 - **Codegen contract**：检查关键探针的内联、调用、循环和指令预算，作为 PR 上
   的确定性结构门禁。
 
@@ -62,6 +62,16 @@ make BENCH_BITS=512 bench-full
 runs/local/build-bench/perf_benchmark_int256 --benchmark_list_tests
 runs/local/build-bench/perf_compare_int256 --gint_full --benchmark_list_tests
 ```
+
+启用 `GINT_BUILD_BENCHMARKS` 后，支持 `__int128` 和 `-fwrapv` 的工具链还提供
+独立目标 `perf_compare_int128_builtin`。该目标用确定性输入逐项校验 gint 与原生
+`__int128` 的结果，可用 `--benchmark_list_tests` 发现 205 个 gint 场景及其原生
+对照。原生有符号算术通过 `-fwrapv` 保持回绕语义。按每项输出的 `CASE` 记录
+选择语义匹配的对照，用 `batch_items` 将批耗时换算为单项耗时。
+
+动态双 limb 除数中，`WideSweep` 循环覆盖 65–126 位非幂除数，`Large126` 的随机
+值则集中在 126 位附近。前者补足长商，后者保留短商分布。与旧结果比较时单列
+`WideSweep` 的 10 项，并同时报告原有 195 项。
 
 过滤器示例：
 

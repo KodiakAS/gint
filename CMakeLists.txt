@@ -291,6 +291,8 @@ if(GINT_BUILD_TESTS)
     add_gint_consumer_test(gint_consumer_odr_cxx11 "${GINT_ODR_STATIC_SOURCES}" 11)
     add_gint_consumer_test(gint_consumer_odr_cxx14 "${GINT_ODR_STATIC_SOURCES}" 14)
     add_gint_consumer_test(gint_consumer_header_contract tests/consumer/header_contract.cpp 11)
+    add_gint_consumer_test(gint_consumer_explicit_instantiation tests/consumer/explicit_instantiation.cpp 11)
+    target_compile_options(gint_consumer_explicit_instantiation PRIVATE -fno-asm)
 
     # Use the configured compiler target, including toolchain and architecture flags.
     # The object build exercises the assembler, where Intel operand-size errors surface.
@@ -617,6 +619,7 @@ endif()
 
 if(GINT_BUILD_BENCHMARKS)
     include(CheckCXXCompilerFlag)
+    include(CheckCXXSourceCompiles)
     find_package(benchmark CONFIG REQUIRED)
 
     set(GINT_BENCH_COMPILE_OPTIONS -O3 -DNDEBUG)
@@ -650,6 +653,21 @@ if(GINT_BUILD_BENCHMARKS)
         add_gint_bench_target(perf_compare_int${bits} ${bits} ON)
     endforeach()
 
+    check_cxx_source_compiles([=[
+        #ifndef __SIZEOF_INT128__
+        #error Native __int128 is required
+        #endif
+        int main() { __int128 value = 0; return static_cast<int>(value); }
+    ]=] GINT_BENCH_HAS_INT128)
+    check_cxx_compiler_flag("-fwrapv" GINT_BENCH_HAS_FWRAPV)
+    if(GINT_BENCH_HAS_INT128 AND GINT_BENCH_HAS_FWRAPV)
+        add_executable(perf_compare_int128_builtin bench/benchmark_int128_vs_builtin.cpp)
+        set_target_properties(perf_compare_int128_builtin PROPERTIES
+            CXX_STANDARD 17 CXX_STANDARD_REQUIRED YES CXX_EXTENSIONS NO)
+        target_link_libraries(perf_compare_int128_builtin PRIVATE benchmark::benchmark gint::gint)
+        # Native signed arithmetic must wrap to match gint.
+        target_compile_options(perf_compare_int128_builtin PRIVATE ${GINT_BENCH_COMPILE_OPTIONS} -fwrapv)
+    endif()
 endif()
 
 if(GINT_INSTALL)

@@ -1,6 +1,7 @@
 #include <array>
 #include <cfenv>
 #include <cmath>
+#include <cstring>
 #include <limits>
 #include <sstream>
 #include <type_traits>
@@ -1051,4 +1052,127 @@ TEST(WideIntegerConversion, BoolConversion)
     U128 o = 1;
     EXPECT_FALSE(static_cast<bool>(z));
     EXPECT_TRUE(static_cast<bool>(o));
+}
+
+namespace
+{
+struct FloatEnvironment
+{
+    std::fenv_t saved;
+    FloatEnvironment() { std::fegetenv(&saved); }
+    ~FloatEnvironment() { std::fesetenv(&saved); }
+};
+
+template <typename Float>
+void expect_float_bits(Float actual, Float expected)
+{
+    EXPECT_EQ(std::memcmp(&actual, &expected, sizeof(Float)), 0) << actual << " versus " << expected;
+}
+
+template <typename Float>
+void verify_int128_rounding()
+{
+    using U128 = unsigned __int128;
+    FloatEnvironment env;
+    const int digits = std::numeric_limits<Float>::digits;
+    for (int mode : {FE_TONEAREST, FE_TOWARDZERO, FE_UPWARD, FE_DOWNWARD})
+    {
+        ASSERT_EQ(std::fesetround(mode), 0);
+        SCOPED_TRACE(testing::Message() << "precision=" << digits << ", mode=" << mode);
+        expect_float_bits(static_cast<Float>(gint::UInt128()), Float(0));
+        expect_float_bits(static_cast<Float>(std::numeric_limits<gint::Int128>::min()), -std::ldexp(Float(1), 127));
+        expect_float_bits(
+            static_cast<Float>(std::numeric_limits<gint::Int128>::max()),
+            mode == FE_UPWARD || mode == FE_TONEAREST ? std::ldexp(Float(1), 127) : std::nextafter(std::ldexp(Float(1), 127), Float(0)));
+
+        for (int exponent : {digits + 1, 63, 64, 126})
+        {
+            const U128 base = U128(1) << exponent;
+            const U128 ulp = U128(1) << (exponent - digits + 1);
+            const Float power = std::ldexp(Float(1), exponent);
+            const Float below = std::nextafter(power, Float(0));
+            const Float above = std::nextafter(power, std::numeric_limits<Float>::infinity());
+            volatile U128 seam = base - 1;
+            expect_float_bits(static_cast<Float>(gint::UInt128(seam)), mode == FE_TONEAREST || mode == FE_UPWARD ? power : below);
+            expect_float_bits(static_cast<Float>(gint::Int128(-seam)), mode == FE_TONEAREST || mode == FE_DOWNWARD ? -power : -below);
+            seam = base;
+            expect_float_bits(static_cast<Float>(gint::UInt128(seam)), power);
+            expect_float_bits(static_cast<Float>(gint::Int128(-seam)), -power);
+            seam = base + 1;
+            expect_float_bits(static_cast<Float>(gint::UInt128(seam)), mode == FE_UPWARD ? above : power);
+            expect_float_bits(static_cast<Float>(gint::Int128(-seam)), mode == FE_DOWNWARD ? -above : -power);
+
+            for (unsigned odd : {0u, 1u})
+            {
+                const Float lower = odd ? above : power;
+                const Float upper = std::nextafter(lower, std::numeric_limits<Float>::infinity());
+                for (int offset : {-1, 0, 1})
+                {
+                    const bool nearest_high = offset > 0 || (offset == 0 && odd);
+                    volatile U128 input = (base + ulp * odd + ulp / 2) + offset;
+                    const bool positive_high = mode == FE_UPWARD || (mode == FE_TONEAREST && nearest_high);
+                    const bool negative_high = mode == FE_DOWNWARD || (mode == FE_TONEAREST && nearest_high);
+                    SCOPED_TRACE(testing::Message() << "exponent=" << exponent << ", odd=" << odd << ", offset=" << offset);
+                    expect_float_bits(static_cast<Float>(gint::UInt128(input)), positive_high ? upper : lower);
+                    expect_float_bits(static_cast<Float>(gint::Int128(-input)), negative_high ? -upper : -lower);
+                }
+            }
+        }
+    }
+}
+}
+
+TEST(WideIntegerConversion, Int128RoundsTiesAndLimbSeamsInAllModes)
+{
+    verify_int128_rounding<float>();
+    verify_int128_rounding<double>();
+}
+
+TEST(WideIntegerConversion, Int128ConstantInputsFollowRoundingModeChanges)
+{
+    using U128 = unsigned __int128;
+    FloatEnvironment env;
+    constexpr gint::Int128 direct((U128(1) << 24) + 1);
+    constexpr gint::UInt128 packed((U128(1) << 64) + 1);
+    const double down = std::ldexp(1.0, 64);
+    const double up = std::nextafter(down, std::numeric_limits<double>::infinity());
+    ASSERT_EQ(std::fesetround(FE_DOWNWARD), 0);
+    expect_float_bits(static_cast<float>(direct), 16777216.0f);
+    expect_float_bits(static_cast<double>(packed), down);
+    ASSERT_EQ(std::fesetround(FE_UPWARD), 0);
+    expect_float_bits(static_cast<float>(direct), 16777218.0f);
+    expect_float_bits(static_cast<double>(packed), up);
+    ASSERT_EQ(std::fesetround(FE_TONEAREST), 0);
+    expect_float_bits(static_cast<float>(direct), 16777216.0f);
+    expect_float_bits(static_cast<double>(packed), down);
+}
+
+TEST(WideIntegerConversion, UInt128FloatOverflowMidpoint)
+{
+    using U128 = unsigned __int128;
+    FloatEnvironment env;
+    const U128 max = ~U128(0) << 104;
+    const U128 midpoint = max + (U128(1) << 103);
+    const float inf = std::numeric_limits<float>::infinity();
+    const float finite = std::numeric_limits<float>::max();
+    for (int mode : {FE_TONEAREST, FE_TOWARDZERO, FE_UPWARD, FE_DOWNWARD})
+    {
+        ASSERT_EQ(std::fesetround(mode), 0);
+        SCOPED_TRACE(testing::Message() << "mode=" << mode);
+        expect_float_bits(static_cast<float>(gint::UInt128(max)), finite);
+        expect_float_bits(static_cast<float>(gint::UInt128(max + 1)), mode == FE_UPWARD ? inf : finite);
+        expect_float_bits(static_cast<float>(gint::UInt128(midpoint - 1)), mode == FE_UPWARD ? inf : finite);
+        const bool overflows = mode == FE_UPWARD || mode == FE_TONEAREST;
+        ASSERT_EQ(std::feclearexcept(FE_ALL_EXCEPT), 0);
+        volatile U128 input = midpoint;
+        const float actual = static_cast<float>(gint::UInt128(input));
+        const int flags = std::fetestexcept(FE_OVERFLOW | FE_INEXACT);
+        expect_float_bits(actual, overflows ? inf : finite);
+        if (overflows)
+        {
+            EXPECT_EQ(flags, FE_OVERFLOW | FE_INEXACT);
+        }
+        expect_float_bits(static_cast<float>(gint::UInt128(midpoint + 1)), overflows ? inf : finite);
+        expect_float_bits(static_cast<float>(gint::UInt128(~U128(0))), overflows ? inf : finite);
+    }
 }

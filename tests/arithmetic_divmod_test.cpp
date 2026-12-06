@@ -69,8 +69,8 @@ TEST(WideIntegerDivision, NativeSmallRemainderMatchesWordOracle)
         uint64_t carry = negative ? 1 : 0;
         for (size_t i = 0; i < 4; ++i)
         {
-            TestAccess<U256>::limb(unsigned_value, i) = words[i];
-            TestAccess<S256>::limb(signed_value, i) = words[i];
+            TestAccess<U256>::set_limb(unsigned_value, i, words[i]);
+            TestAccess<S256>::set_limb(signed_value, i, words[i]);
             const u128 value = u128(negative ? ~words[i] : words[i]) + carry;
             magnitude[i] = static_cast<uint64_t>(value);
             carry = static_cast<uint64_t>(value >> 64);
@@ -187,6 +187,8 @@ void expect_divmod(const Int & dividend, const Int & divisor, const Int & quotie
         ::testing::Message() << "bits=" << Int::bits << ", dividend=" << gint::to_string(dividend)
                              << ", divisor=" << gint::to_string(divisor));
     const auto result = gint::divmod(dividend, divisor);
+    EXPECT_EQ(dividend / divisor, quotient);
+    EXPECT_EQ(dividend % divisor, remainder);
     EXPECT_EQ(result.quotient, quotient);
     EXPECT_EQ(result.remainder, remainder);
 }
@@ -202,7 +204,7 @@ void check_signed_divmod_boundaries()
     expect_divmod(Int(123), min, Int(0), Int(123));
     expect_divmod(Int(0), Int(-7), Int(0), Int(0));
 
-    const Int divisor = (Int(1) << 192) + Int(1);
+    const Int divisor = (Int(1) << (Bits < 256 ? Bits - 4 : 192)) + Int(1);
     const Int dividend = divisor * Int(5) + Int(17);
     expect_divmod(dividend, divisor, Int(5), Int(17));
     expect_divmod(dividend, -divisor, Int(-5), Int(17));
@@ -213,6 +215,8 @@ void check_signed_divmod_boundaries()
 
 TEST(WideIntegerDivision, PublicDivModPreservesSignedEdgeSemantics)
 {
+    check_signed_divmod_boundaries<64>();
+    check_signed_divmod_boundaries<128>();
     check_signed_divmod_boundaries<256>();
     check_signed_divmod_boundaries<512>();
     check_signed_divmod_boundaries<1024>();
@@ -425,6 +429,15 @@ TEST(WideIntegerDivision, TwoLimbDivisorBoundaries128)
     expect_native_128_divmod<UInt128>(max, UInt128(quarter - 1));
     expect_native_128_divmod<UInt128>(low - 1, UInt128(low));
     expect_native_128_divmod<UInt128>(low, UInt128(low));
+
+    // Straddle the 64-bit estimate threshold and exercise both corrections at a large quotient.
+    const u128 threshold = u128(1) << 96;
+    for (const u128 d : {threshold - 1, threshold + 1})
+    {
+        const u128 multiple = d * UINT32_MAX;
+        expect_native_128_divmod<UInt128>(multiple - 1, UInt128(d));
+        expect_native_128_divmod<UInt128>(multiple, UInt128(d));
+    }
 
     const u128 large = quarter + 1;
     for (unsigned q = 0; q < 4; ++q)
@@ -1044,16 +1057,18 @@ TEST(WideIntegerDivision, SignedLimbDiv)
     EXPECT_EQ(q * rhs + r, lhs);
 }
 
-TEST(WideIntegerDivision, Div128SingleLimbPath)
+TEST(WideIntegerDivision, Div64SingleLimbPath)
 {
     using U64 = gint::integer<64, unsigned>;
     U64 a = 123456789ULL;
     U64 b = 12345ULL;
-    U64 q = TestAccess<U64>::div_128(a, b);
+    U64 q = a / b;
     EXPECT_EQ(static_cast<uint64_t>(q), static_cast<uint64_t>(a) / static_cast<uint64_t>(b));
 
     U64 z = 0;
-    EXPECT_EQ(TestAccess<U64>::div_128(a, z), U64(0));
+    const auto zero_division = gint::divmod(a, z);
+    EXPECT_EQ(zero_division.quotient, U64(0));
+    EXPECT_EQ(zero_division.remainder, a);
 }
 
 TEST(WideIntegerDivision, Div128LargeDivisorSmallQuotient)
@@ -1061,11 +1076,11 @@ TEST(WideIntegerDivision, Div128LargeDivisorSmallQuotient)
     using U128 = gint::integer<128, unsigned>;
     const U128 divisor = (U128(1) << 126) + U128(7);
 
-    EXPECT_EQ(TestAccess<U128>::div_128(divisor - U128(1), divisor), U128(0));
+    EXPECT_EQ((divisor - U128(1)) / divisor, U128(0));
     for (uint64_t expected = 1; expected <= 3; ++expected)
     {
         const U128 lhs = divisor * U128(expected) + U128(11);
-        EXPECT_EQ(TestAccess<U128>::div_128(lhs, divisor), U128(expected));
+        EXPECT_EQ(lhs / divisor, U128(expected));
     }
 }
 
@@ -1073,13 +1088,13 @@ TEST(WideIntegerDivision, DivLargeBreak)
 {
     using U512 = gint::integer<512, unsigned>;
     U512 lhs;
-    TestAccess<U512>::limb(lhs, 0) = 0;
-    TestAccess<U512>::limb(lhs, 1) = 0xffffffffffffffffULL;
-    TestAccess<U512>::limb(lhs, 2) = 1;
+    TestAccess<U512>::set_limb(lhs, 0, 0);
+    TestAccess<U512>::set_limb(lhs, 1, 0xffffffffffffffffULL);
+    TestAccess<U512>::set_limb(lhs, 2, 1);
     U512 divisor;
-    TestAccess<U512>::limb(divisor, 0) = 0xffffffffffffffffULL;
-    TestAccess<U512>::limb(divisor, 1) = 0xffffffffffffffffULL;
-    TestAccess<U512>::limb(divisor, 2) = 0;
+    TestAccess<U512>::set_limb(divisor, 0, 0xffffffffffffffffULL);
+    TestAccess<U512>::set_limb(divisor, 1, 0xffffffffffffffffULL);
+    TestAccess<U512>::set_limb(divisor, 2, 0);
     U512 q = TestAccess<U512>::div_large(lhs, divisor, 2);
     EXPECT_EQ(static_cast<uint64_t>(q), 1ULL);
 }
@@ -1323,31 +1338,31 @@ TEST(WideIntegerDivision, UnsignedDivision_MinValueBranches)
     EXPECT_FALSE(TestAccess<S256>::is_min_value(-(S256(1) << 200)));
 
     // divisor_limbs == 1
-    S256 q_one = TestAccess<S256>::div_unsigned_path(min, S256(1), true, false, true, false);
+    S256 q_one = TestAccess<S256>::div_unsigned_path(min, S256(1), true);
     EXPECT_EQ(q_one, min);
 
     // power-of-two divisor
     S256 pow_div = S256(1) << 120;
-    S256 q_pow = TestAccess<S256>::div_unsigned_path(min, pow_div, true, false, true, false);
+    S256 q_pow = TestAccess<S256>::div_unsigned_path(min, pow_div, true);
     EXPECT_EQ(q_pow, -(S256(1) << 135));
 
     // rhs_is_min handling
     S256 rhs_min = min;
     S256 small = 123;
-    S256 q_rhs_min = TestAccess<S256>::div_unsigned_path(small, rhs_min, false, true, false, true);
+    S256 q_rhs_min = TestAccess<S256>::div_unsigned_path(small, rhs_min, true);
     EXPECT_EQ(q_rhs_min, S256(0));
 
     // divisor_limbs == 2
     S256 two_limb = (S256(1) << 96) + S256(7);
-    EXPECT_EQ(TestAccess<S256>::div_unsigned_path(min, two_limb, true, false, true, false), min / two_limb);
+    EXPECT_EQ(TestAccess<S256>::div_unsigned_path(min, two_limb, true), min / two_limb);
 
     // divisor_limbs == 3
     S256 three_limb = (S256(1) << 180) + (S256(1) << 100) + S256(9);
-    EXPECT_EQ(TestAccess<S256>::div_unsigned_path(min, three_limb, true, false, true, false), min / three_limb);
+    EXPECT_EQ(TestAccess<S256>::div_unsigned_path(min, three_limb, true), min / three_limb);
 
     // generic div_large path (divisor_limbs == 4)
     S256 four_limb = (S256(1) << 240) + (S256(1) << 128) + (S256(1) << 64) + S256(11);
-    EXPECT_EQ(TestAccess<S256>::div_unsigned_path(min, four_limb, true, false, true, false), min / four_limb);
+    EXPECT_EQ(TestAccess<S256>::div_unsigned_path(min, four_limb, true), min / four_limb);
 }
 
 TEST(WideIntegerDivision, UnsignedDivision_MinValueSmallType)
@@ -1355,15 +1370,19 @@ TEST(WideIntegerDivision, UnsignedDivision_MinValueSmallType)
     using S128 = gint::integer<128, signed>;
     const S128 min = std::numeric_limits<S128>::min();
     S128 divisor = (S128(1) << 80) + S128(5);
-    EXPECT_EQ(TestAccess<S128>::div_unsigned_path(min, divisor, true, false, true, false), min / divisor);
+    const __int128 min_native = static_cast<__int128>(static_cast<unsigned __int128>(1) << 127);
+    const __int128 divisor_native = (static_cast<__int128>(1) << 80) + 5;
+    const auto result = gint::divmod(min, divisor);
+    EXPECT_EQ(result.quotient, S128(min_native / divisor_native));
+    EXPECT_EQ(result.remainder, S128(min_native % divisor_native));
 }
 
 TEST(WideIntegerDivision, IsMinValueRejectsNonZeroLowLimbs)
 {
     using S256 = gint::integer<256, signed>;
     S256 candidate;
-    TestAccess<S256>::limb(candidate, 3) = static_cast<uint64_t>(1ULL << 63);
-    TestAccess<S256>::limb(candidate, 0) = 1;
+    TestAccess<S256>::set_limb(candidate, 3, static_cast<uint64_t>(1ULL << 63));
+    TestAccess<S256>::set_limb(candidate, 0, 1);
     EXPECT_FALSE(TestAccess<S256>::is_min_value(candidate));
 }
 
@@ -1384,27 +1403,29 @@ TEST(WideIntegerDivision, DivLarge2StubSingleLimbType)
     EXPECT_EQ(TestAccess<U64>::div_large_2(lhs, divisor), lhs / divisor);
 }
 
-TEST(WideIntegerDivision, DivLarge3StubTwoLimbType)
+TEST(WideIntegerDivision, Div128TwoLimbDivisor)
 {
-    using U128 = gint::integer<128, unsigned>;
-    U128 lhs = (U128(1) << 96) + U128(5);
-    U128 divisor = (U128(1) << 64) + U128(3);
-    EXPECT_EQ(TestAccess<U128>::div_large_3(lhs, divisor), lhs / divisor);
+    using U128 = gint::UInt128;
+    const U128 divisor = (U128(1) << 64) + 3;
+    const U128 expected = U128(1) << 32;
+    const U128 dividend = divisor * expected + 5;
+    EXPECT_EQ(dividend / divisor, expected);
+    EXPECT_EQ(dividend % divisor, U128(5));
 }
 
 TEST(WideIntegerDivision, DivLargeGeneric_AddbackBranch)
 {
     using U256 = gint::integer<256, unsigned>;
     U256 lhs;
-    TestAccess<U256>::limb(lhs, 0) = 15319920140141428228ULL;
-    TestAccess<U256>::limb(lhs, 1) = 6844823494456829948ULL;
-    TestAccess<U256>::limb(lhs, 2) = 8650597808387393596ULL;
-    TestAccess<U256>::limb(lhs, 3) = 16347772628613761532ULL;
+    TestAccess<U256>::set_limb(lhs, 0, 15319920140141428228ULL);
+    TestAccess<U256>::set_limb(lhs, 1, 6844823494456829948ULL);
+    TestAccess<U256>::set_limb(lhs, 2, 8650597808387393596ULL);
+    TestAccess<U256>::set_limb(lhs, 3, 16347772628613761532ULL);
 
     U256 divisor;
-    TestAccess<U256>::limb(divisor, 0) = 2642655789404796171ULL;
-    TestAccess<U256>::limb(divisor, 1) = 12954822196855299360ULL;
-    TestAccess<U256>::limb(divisor, 2) = 10810217670908235955ULL;
+    TestAccess<U256>::set_limb(divisor, 0, 2642655789404796171ULL);
+    TestAccess<U256>::set_limb(divisor, 1, 12954822196855299360ULL);
+    TestAccess<U256>::set_limb(divisor, 2, 10810217670908235955ULL);
 
     U256 q = TestAccess<U256>::div_large(lhs, divisor, 3);
     U256 expected = lhs / divisor;
@@ -1422,15 +1443,15 @@ TEST(WideIntegerDivision, DivLargeGenericConstructedAddbackBranch)
     constexpr uint64_t q_digit = 2513787319205155663ULL;
 
     U512 lhs;
-    TestAccess<U512>::limb(lhs, 0) = 7865594366602207753ULL;
-    TestAccess<U512>::limb(lhs, 1) = 14317669559219201549ULL;
-    TestAccess<U512>::limb(lhs, 2) = 18061272594500877176ULL;
-    TestAccess<U512>::limb(lhs, 3) = 1890733067841405531ULL;
+    TestAccess<U512>::set_limb(lhs, 0, 7865594366602207753ULL);
+    TestAccess<U512>::set_limb(lhs, 1, 14317669559219201549ULL);
+    TestAccess<U512>::set_limb(lhs, 2, 18061272594500877176ULL);
+    TestAccess<U512>::set_limb(lhs, 3, 1890733067841405531ULL);
 
     U512 divisor;
-    TestAccess<U512>::limb(divisor, 0) = 13930160852258120406ULL;
-    TestAccess<U512>::limb(divisor, 1) = 11788048577503494824ULL;
-    TestAccess<U512>::limb(divisor, 2) = 13874630024467741450ULL;
+    TestAccess<U512>::set_limb(divisor, 0, 13930160852258120406ULL);
+    TestAccess<U512>::set_limb(divisor, 1, 11788048577503494824ULL);
+    TestAccess<U512>::set_limb(divisor, 2, 13874630024467741450ULL);
 
     U512 q = TestAccess<U512>::div_large(lhs, divisor, 3);
     EXPECT_EQ(q, U512(q_digit - 1));
@@ -1480,9 +1501,9 @@ TEST(WideIntegerDivision, DivLarge3EarlyReturnWhenDividendShorter)
     using U256 = gint::integer<256, unsigned>;
     U256 lhs = 5;
     U256 divisor;
-    TestAccess<U256>::limb(divisor, 0) = 1;
-    TestAccess<U256>::limb(divisor, 1) = 2;
-    TestAccess<U256>::limb(divisor, 2) = static_cast<uint64_t>(1ULL << 63); // keep three-limb divisor
+    TestAccess<U256>::set_limb(divisor, 0, 1);
+    TestAccess<U256>::set_limb(divisor, 1, 2);
+    TestAccess<U256>::set_limb(divisor, 2, static_cast<uint64_t>(1ULL << 63)); // keep three-limb divisor
 
     EXPECT_EQ(TestAccess<U256>::div_large_3(lhs, divisor), U256(0));
 }
@@ -1491,15 +1512,15 @@ TEST(WideIntegerDivision, DivLarge2Generic_AddbackBranch)
 {
     using U512 = gint::integer<512, unsigned>;
     U512 lhs;
-    TestAccess<U512>::limb(lhs, 0) = 14627284802991019572ULL;
-    TestAccess<U512>::limb(lhs, 1) = 10210465436952577038ULL;
-    TestAccess<U512>::limb(lhs, 2) = 4609778614729378691ULL;
-    TestAccess<U512>::limb(lhs, 3) = 7741901622370343826ULL;
-    TestAccess<U512>::limb(lhs, 4) = 10933104939142465497ULL;
+    TestAccess<U512>::set_limb(lhs, 0, 14627284802991019572ULL);
+    TestAccess<U512>::set_limb(lhs, 1, 10210465436952577038ULL);
+    TestAccess<U512>::set_limb(lhs, 2, 4609778614729378691ULL);
+    TestAccess<U512>::set_limb(lhs, 3, 7741901622370343826ULL);
+    TestAccess<U512>::set_limb(lhs, 4, 10933104939142465497ULL);
 
     U512 divisor;
-    TestAccess<U512>::limb(divisor, 0) = 13705805734369151841ULL;
-    TestAccess<U512>::limb(divisor, 1) = 12445310395029312220ULL;
+    TestAccess<U512>::set_limb(divisor, 0, 13705805734369151841ULL);
+    TestAccess<U512>::set_limb(divisor, 1, 12445310395029312220ULL);
 
     U512 q = TestAccess<U512>::div_large_2(lhs, divisor);
     U512 expected = lhs / divisor;
@@ -1515,18 +1536,18 @@ TEST(WideIntegerDivision, DivLarge2GenericLoopUpwardAndAddback)
     // Fixed operands that exercise the n != 4 two-limb loop's upward qhat
     // correction and add-back path.
     U512 lhs;
-    TestAccess<U512>::limb(lhs, 0) = 6295741537884838863ULL;
-    TestAccess<U512>::limb(lhs, 1) = 14138627545845163593ULL;
-    TestAccess<U512>::limb(lhs, 2) = 6391316625312145471ULL;
-    TestAccess<U512>::limb(lhs, 3) = 15338468070455510617ULL;
-    TestAccess<U512>::limb(lhs, 4) = 7382200937827080594ULL;
-    TestAccess<U512>::limb(lhs, 5) = 11782123156758599754ULL;
-    TestAccess<U512>::limb(lhs, 6) = 13632931721610285019ULL;
-    TestAccess<U512>::limb(lhs, 7) = 11884197023051099476ULL;
+    TestAccess<U512>::set_limb(lhs, 0, 6295741537884838863ULL);
+    TestAccess<U512>::set_limb(lhs, 1, 14138627545845163593ULL);
+    TestAccess<U512>::set_limb(lhs, 2, 6391316625312145471ULL);
+    TestAccess<U512>::set_limb(lhs, 3, 15338468070455510617ULL);
+    TestAccess<U512>::set_limb(lhs, 4, 7382200937827080594ULL);
+    TestAccess<U512>::set_limb(lhs, 5, 11782123156758599754ULL);
+    TestAccess<U512>::set_limb(lhs, 6, 13632931721610285019ULL);
+    TestAccess<U512>::set_limb(lhs, 7, 11884197023051099476ULL);
 
     U512 divisor;
-    TestAccess<U512>::limb(divisor, 0) = 17513998343136139140ULL;
-    TestAccess<U512>::limb(divisor, 1) = 6443127926368659239ULL;
+    TestAccess<U512>::set_limb(divisor, 0, 17513998343136139140ULL);
+    TestAccess<U512>::set_limb(divisor, 1, 6443127926368659239ULL);
 
     U512 q = TestAccess<U512>::div_large_2(lhs, divisor);
     U512 expected = TestAccess<U512>::div_large(lhs, divisor, 2);
@@ -1581,15 +1602,15 @@ TEST(WideIntegerDivision, DivLarge3QhatAdjustmentBreak)
     // Fixed operands that force the three-limb qhat adjustment loop to stop
     // after the carry crosses one base limb.
     U256 lhs;
-    TestAccess<U256>::limb(lhs, 0) = 6565772855194965757ULL;
-    TestAccess<U256>::limb(lhs, 1) = 6890790792660555462ULL;
-    TestAccess<U256>::limb(lhs, 2) = 7302078116051201395ULL;
-    TestAccess<U256>::limb(lhs, 3) = 7241624559238170523ULL;
+    TestAccess<U256>::set_limb(lhs, 0, 6565772855194965757ULL);
+    TestAccess<U256>::set_limb(lhs, 1, 6890790792660555462ULL);
+    TestAccess<U256>::set_limb(lhs, 2, 7302078116051201395ULL);
+    TestAccess<U256>::set_limb(lhs, 3, 7241624559238170523ULL);
 
     U256 divisor;
-    TestAccess<U256>::limb(divisor, 0) = 6958441993705679365ULL;
-    TestAccess<U256>::limb(divisor, 1) = 17057296535633014190ULL;
-    TestAccess<U256>::limb(divisor, 2) = 8175714336819284825ULL;
+    TestAccess<U256>::set_limb(divisor, 0, 6958441993705679365ULL);
+    TestAccess<U256>::set_limb(divisor, 1, 17057296535633014190ULL);
+    TestAccess<U256>::set_limb(divisor, 2, 8175714336819284825ULL);
 
     U256 q = TestAccess<U256>::div_large_3(lhs, divisor);
     U256 expected = TestAccess<U256>::div_large(lhs, divisor, 3);
@@ -1676,4 +1697,113 @@ TEST(WideIntegerDivision, PublicDivModThreeLimbAddback)
     using UInt1024 = gint::integer<1024, unsigned>;
     expect_divmod(UInt512(dividend), UInt512(divisor), UInt512(quotient), UInt512(remainder));
     expect_divmod(UInt1024(dividend), UInt1024(divisor), UInt1024(quotient), UInt1024(remainder));
+}
+
+TEST(WideIntegerDivision, Int128ConstantDivisorsAndSelfAlias)
+{
+    using gint::Int128;
+    const Int128 min = std::numeric_limits<Int128>::min();
+    EXPECT_EQ(min / 1, min);
+    EXPECT_EQ(min / -1, min);
+    EXPECT_EQ(min % -1, 0);
+    EXPECT_EQ(min / min, 1);
+    EXPECT_EQ(min % min, 0);
+
+    Int128 n = -(Int128(1) << 90) - 65;
+    const Int128 q = -(Int128(1) << 84) - 1;
+    EXPECT_EQ(n / 64, q);
+    EXPECT_EQ(n / -64, -q);
+    EXPECT_EQ(n % 64, -1);
+    EXPECT_EQ(n % -64, -1);
+    EXPECT_EQ(n / Int128(-64), -q);
+    EXPECT_EQ(n % Int128(-64), -1);
+    EXPECT_EQ(Int128(-109) / 10, -10);
+    EXPECT_EQ(Int128(-109) % 10, -9);
+    EXPECT_EQ(Int128(-3000000009LL) / 1000000000, -3);
+    EXPECT_EQ(Int128(-3000000009LL) % 1000000000, -9);
+
+    n /= n;
+    EXPECT_EQ(n, 1);
+    n = min;
+    n %= n;
+    EXPECT_EQ(n, 0);
+}
+
+TEST(WideIntegerDivision, Int128MixedUnsigned128DivisionKeepsBothMathematicalValues)
+{
+    using gint::Int128;
+    using U128 = unsigned __int128;
+    const U128 sign_bit = U128(1) << 127;
+    const Int128 min = std::numeric_limits<Int128>::min();
+    const Int128 max = std::numeric_limits<Int128>::max();
+    EXPECT_EQ(min / sign_bit, -1);
+    EXPECT_EQ(min % sign_bit, 0);
+    EXPECT_EQ(min / (sign_bit + 1), 0);
+    EXPECT_EQ(min % (sign_bit + 1), min);
+    EXPECT_EQ(max / ~U128(0), 0);
+    EXPECT_EQ(max % ~U128(0), max);
+    EXPECT_EQ(sign_bit / min, -1);
+    EXPECT_EQ((sign_bit + 1) % min, 1);
+    EXPECT_EQ(~U128(0) / Int128(-1), 1); // The final quotient wraps.
+    EXPECT_EQ(~U128(0) % Int128(11), 2);
+
+    Int128 value = min;
+    value /= sign_bit;
+    EXPECT_EQ(value, -1);
+    value = min;
+    value %= sign_bit + 1;
+    EXPECT_EQ(value, min);
+}
+
+TEST(WideIntegerDivision, UInt128DivmodHighDivisorsAtQuotientBoundaries)
+{
+    using gint::UInt128;
+    const UInt128 band = (UInt128(1) << 126) + 7;
+    const UInt128 top = (UInt128(1) << 127) + 7;
+    for (const auto & divisor : {band, top})
+    {
+        const unsigned last = divisor == band ? 3 : 1;
+        for (unsigned q = 1; q <= last; ++q)
+        {
+            SCOPED_TRACE(testing::Message() << "q=" << q << ", divisor=" << divisor);
+            const UInt128 exact = divisor * q;
+            const auto below = gint::divmod(exact - 1, divisor);
+            const auto equal = gint::divmod(exact, divisor);
+            const auto above = gint::divmod(exact + 1, divisor);
+            EXPECT_EQ(below.quotient, q - 1);
+            EXPECT_EQ(below.remainder, divisor - 1);
+            EXPECT_EQ(equal.quotient, q);
+            EXPECT_EQ(equal.remainder, 0);
+            EXPECT_EQ(above.quotient, q);
+            EXPECT_EQ(above.remainder, 1);
+        }
+    }
+    const UInt128 narrow(UINT64_MAX);
+    const UInt128 power = UInt128(1) << 64;
+    EXPECT_EQ(narrow / power, 0);
+    EXPECT_EQ(narrow % power, narrow);
+    EXPECT_EQ((power + 1) / power, 1);
+    EXPECT_EQ((power + 1) % power, 1);
+}
+
+TEST(WideIntegerDivision, ReverseUnscopedEnumDivMod)
+{
+    enum Count
+    {
+        ten = 10
+    };
+    using S64 = gint::integer<64, signed>;
+    using U64 = gint::integer<64, unsigned>;
+    EXPECT_EQ(ten / S64(3), S64(3));
+    EXPECT_EQ(ten % S64(3), S64(1));
+    EXPECT_EQ(ten / U64(3), U64(3));
+    EXPECT_EQ(ten % U64(3), U64(1));
+    EXPECT_EQ(ten / gint::Int128(3), gint::Int128(3));
+    EXPECT_EQ(ten % gint::Int128(3), gint::Int128(1));
+    EXPECT_EQ(ten / gint::UInt128(3), gint::UInt128(3));
+    EXPECT_EQ(ten % gint::UInt128(3), gint::UInt128(1));
+    EXPECT_EQ(ten / gint::Int256(3), gint::Int256(3));
+    EXPECT_EQ(ten % gint::Int256(3), gint::Int256(1));
+    EXPECT_EQ(ten / gint::UInt256(3), gint::UInt256(3));
+    EXPECT_EQ(ten % gint::UInt256(3), gint::UInt256(1));
 }

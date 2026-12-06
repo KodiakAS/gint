@@ -156,6 +156,16 @@ GINT_PERF_NOINLINE void gint_perf_shift_right256(gint::UInt256 * out, const gint
     *out = *value >> shift;
 }
 
+GINT_PERF_NOINLINE void gint_perf_shift_left512(UInt512 * out, const UInt512 * value, unsigned int shift)
+{
+    *out = *value << shift;
+}
+
+GINT_PERF_NOINLINE void gint_perf_shift_right512(UInt512 * out, const UInt512 * value, unsigned int shift)
+{
+    *out = *value >> shift;
+}
+
 GINT_PERF_NOINLINE bool gint_perf_equal256(const gint::UInt256 * lhs, const gint::UInt256 * rhs)
 {
     return *lhs == *rhs;
@@ -189,6 +199,225 @@ GINT_PERF_NOINLINE unsigned gint_perf_hex_digit(unsigned char value)
     return gint::detail::hexadecimal_digit_value(value);
 }
 
+GINT_PERF_NOINLINE void gint_perf_u128_from_double(gint::UInt128 * out, double value)
+{
+    *out = value;
+}
+
+GINT_PERF_NOINLINE void gint_perf_i128_from_float(gint::Int128 * out, float value)
+{
+    *out = value;
+}
+
+GINT_PERF_NOINLINE bool gint_perf_i128_less_double(const gint::Int128 * lhs, double rhs)
+{
+    return *lhs < rhs;
+}
+
+GINT_PERF_NOINLINE bool gint_perf_u128_less_float(const gint::UInt128 * lhs, float rhs)
+{
+    return *lhs < rhs;
+}
+
+GINT_PERF_NOINLINE float gint_perf_u128_to_float(const gint::UInt128 * value)
+{
+    return static_cast<float>(*value);
+}
+
+GINT_PERF_NOINLINE double gint_perf_i128_to_double(const gint::Int128 * value)
+{
+    return static_cast<double>(*value);
+}
+
+GINT_PERF_NOINLINE bool gint_perf_i128_less(const gint::Int128 * lhs, const gint::Int128 * rhs)
+{
+    return *lhs < *rhs;
+}
+
+GINT_PERF_NOINLINE bool gint_perf_u128_less_u64(const gint::UInt128 * lhs, std::uint64_t rhs)
+{
+    return *lhs < rhs;
+}
+
+GINT_PERF_NOINLINE void gint_perf_div128_narrow_constant(gint::UInt128 * out, std::uint64_t dividend)
+{
+    *out = gint::UInt128(dividend) / gint::UInt128((static_cast<unsigned __int128>(1) << 100) + 9);
+}
+
+GINT_PERF_NOINLINE void gint_perf_mod128_narrow_constant(gint::UInt128 * out, std::uint64_t dividend)
+{
+    *out = gint::UInt128(dividend) % gint::UInt128((static_cast<unsigned __int128>(1) << 100) + 9);
+}
+
+GINT_PERF_NOINLINE void gint_perf_div128_negative_power_of_two(gint::Int128 * out, const gint::Int128 * dividend)
+{
+    *out = *dividend / -64;
+}
+
+GINT_PERF_NOINLINE void gint_perf_mod128_power_of_two(gint::Int128 * out, const gint::Int128 * dividend)
+{
+    *out = *dividend % gint::Int128(64);
+}
+
+GINT_PERF_NOINLINE void gint_perf_div128_signed_decimal(gint::Int128 * out, const gint::Int128 * dividend)
+{
+    *out = *dividend / 10;
+}
+
+GINT_PERF_NOINLINE void gint_perf_div128_unsigned_decimal(gint::UInt128 * out, const gint::UInt128 * dividend)
+{
+    *out = *dividend / 10u;
+}
+
+GINT_PERF_NOINLINE void gint_perf_div_assign128_constant(gint::UInt128 * out, const gint::UInt128 * values)
+{
+    for (unsigned i = 0; i < 256; ++i)
+    {
+        auto value = values[i];
+        value /= gint::UInt128(10);
+        out[i] = value;
+    }
+}
+
+GINT_PERF_NOINLINE void gint_perf_mod_assign128_constant(gint::UInt128 * out, const gint::UInt128 * values)
+{
+    for (unsigned i = 0; i < 256; ++i)
+    {
+        auto value = values[i];
+        value %= gint::UInt128(10);
+        out[i] = value;
+    }
+}
+
+GINT_PERF_NOINLINE void gint_perf_div128_narrow_constant_batch(gint::UInt128 * out, const std::uint64_t * values)
+{
+    const gint::UInt128 divisor((static_cast<unsigned __int128>(1) << 80) + 3);
+    for (unsigned i = 0; i < 256; ++i)
+        out[i] = gint::UInt128(values[i]) / divisor;
+}
+
+GINT_PERF_NOINLINE void gint_perf_mod128_narrow_constant_batch(gint::UInt128 * out, const std::uint64_t * values)
+{
+    const gint::UInt128 divisor((static_cast<unsigned __int128>(1) << 80) + 3);
+    for (unsigned i = 0; i < 256; ++i)
+        out[i] = gint::UInt128(values[i]) % divisor;
+}
+
+GINT_PERF_NOINLINE void gint_perf_i128_bit_not_batch(gint::Int128 * out, const gint::Int128 * values)
+{
+    for (unsigned i = 0; i < 256; ++i)
+        out[i] = ~values[i];
+}
+
+GINT_PERF_NOINLINE void gint_perf_u128_shift_left37_batch(gint::UInt128 * out, const gint::UInt128 * values)
+{
+    for (unsigned i = 0; i < 256; ++i)
+        out[i] = values[i] << 37u;
+}
+
+GINT_PERF_NOINLINE void gint_perf_i128_mod_decimal(gint::Int128 * out, const gint::Int128 * values)
+{
+    *out = *values % 10;
+}
+
+GINT_PERF_NOINLINE void gint_perf_u128_mod_billion(gint::UInt128 * out, const gint::UInt128 * values)
+{
+    *out = *values % 1000000000u;
+}
+
+GINT_PERF_NOINLINE void gint_perf_u128_dot(gint::UInt128 * out, const gint::UInt128 * lhs, const gint::UInt128 * rhs)
+{
+    gint::UInt128 result;
+    for (unsigned i = 0; i < 256; ++i)
+        result += lhs[i] * rhs[i];
+    *out = result;
+}
+
+GINT_PERF_NOINLINE void gint_perf_u128_add_chain(gint::UInt128 * out, const gint::UInt128 * values)
+{
+    gint::UInt128 result = values[0];
+    for (unsigned i = 1; i < 256; ++i)
+        result += values[i];
+    *out = result;
+}
+
+GINT_PERF_NOINLINE void gint_perf_u128_mul_chain(gint::UInt128 * out, const gint::UInt128 * values)
+{
+    gint::UInt128 result = values[0];
+    for (unsigned i = 1; i < 256; ++i)
+        result *= values[i];
+    *out = result;
+}
+
+GINT_PERF_NOINLINE void gint_perf_i128_bit_and_batch(gint::Int128 * out, const gint::Int128 * lhs, const gint::Int128 * rhs)
+{
+    for (unsigned i = 0; i < 256; ++i)
+        out[i] = lhs[i] & rhs[i];
+}
+
+GINT_PERF_NOINLINE void gint_perf_i128_bit_and_assign_batch(gint::Int128 * lhs, const gint::Int128 * rhs)
+{
+    for (unsigned i = 0; i < 256; ++i)
+        lhs[i] &= rhs[i];
+}
+
+GINT_PERF_NOINLINE void gint_perf_i128_bit_or_batch(gint::Int128 * out, const gint::Int128 * lhs, const gint::Int128 * rhs)
+{
+    for (unsigned i = 0; i < 256; ++i)
+        out[i] = lhs[i] | rhs[i];
+}
+
+GINT_PERF_NOINLINE void gint_perf_i128_bit_or_assign_batch(gint::Int128 * lhs, const gint::Int128 * rhs)
+{
+    for (unsigned i = 0; i < 256; ++i)
+        lhs[i] |= rhs[i];
+}
+
+GINT_PERF_NOINLINE void gint_perf_i128_bit_xor_batch(gint::Int128 * out, const gint::Int128 * lhs, const gint::Int128 * rhs)
+{
+    for (unsigned i = 0; i < 256; ++i)
+        out[i] = lhs[i] ^ rhs[i];
+}
+
+GINT_PERF_NOINLINE void gint_perf_i128_bit_xor_assign_batch(gint::Int128 * lhs, const gint::Int128 * rhs)
+{
+    for (unsigned i = 0; i < 256; ++i)
+        lhs[i] ^= rhs[i];
+}
+
+// Expose the [2^126, 2^127) kernel after propagation of the divisor range.
+// Ordinary calls to gint::divmod can keep the generic dispatch out of line.
+#if defined(__GNUC__) && !defined(__clang__)
+__attribute__((flatten))
+#endif
+GINT_PERF_NOINLINE void
+gint_perf_divmod128_band126_127(
+    gint::divmod_result<gint::UInt128> * out, const gint::UInt128 * dividend, std::uint64_t high, std::uint64_t low)
+{
+    using u128 = unsigned __int128;
+    high = (high & ((UINT64_C(1) << 62) - 1)) | (UINT64_C(1) << 62);
+    const gint::UInt128 divisor((u128(high) << 64) | (low | 1));
+#if defined(__clang__)
+    [[clang::always_inline]]
+#endif
+    {
+        *out = gint::divmod(*dividend, divisor);
+    }
+}
+
+GINT_PERF_NOINLINE void gint_perf_u128_increment(gint::UInt128 * value)
+{
+    ++*value;
+}
+
+GINT_PERF_NOINLINE void gint_perf_u128_reduce_sum(gint::UInt128 * out, const gint::UInt128 * values)
+{
+    gint::UInt128 sum;
+    for (unsigned i = 0; i < 256; ++i)
+        sum += values[i];
+    *out = sum;
+}
+
 // Keep the divisor dynamic and in the two-limb estimate range [2^64, 2^126).
 #if defined(__GNUC__) && !defined(__clang__)
 __attribute__((flatten))
@@ -205,6 +434,23 @@ gint_perf_divmod128_two_limbs(
 #endif
     {
         *result = gint::divmod(*dividend, divisor);
+    }
+}
+
+// A divisor in [2^96, 2^126) needs no wide runtime division, even on AArch64.
+#if defined(__GNUC__) && !defined(__clang__)
+__attribute__((flatten))
+#endif
+GINT_PERF_NOINLINE void
+gint_perf_divmod128_high_estimate(gint::divmod_result<gint::UInt128> * out, const gint::UInt128 * dividend, unsigned __int128 bits)
+{
+    using u128 = unsigned __int128;
+    const gint::UInt128 divisor((bits & ((u128(1) << 126) - 1)) | (u128(1) << 96) | 1);
+#if defined(__clang__)
+    [[clang::always_inline]]
+#endif
+    {
+        *out = gint::divmod(*dividend, divisor);
     }
 }
 
@@ -236,7 +482,9 @@ gint_perf_divmod512_u64(gint::divmod_result<UInt512> * result, const UInt512 * d
     // Set the operand shape directly. GCC's out-of-line wide shift hides the
     // known top bit from the dispatcher and leaves unrelated kernels reachable.
     UInt512 full_width_dividend = *dividend;
-    gint::detail::integer_test_access<512, unsigned>::limb(full_width_dividend, UInt512::limbs - 1) |= UINT64_C(1) << 63;
+    using DividendAccess = gint::detail::integer_test_access<512, unsigned>;
+    DividendAccess::set_limb(
+        full_width_dividend, UInt512::limbs - 1, DividendAccess::limb(full_width_dividend, UInt512::limbs - 1) | (UINT64_C(1) << 63));
 #if defined(__clang__)
     [[clang::always_inline]]
 #endif
@@ -253,7 +501,9 @@ gint_perf_divmod1024_u64(gint::divmod_result<UInt1024> * result, const UInt1024 
 {
     const UInt1024 wide_divisor((divisor & 0x7FFFFFFFFFFFFFFFULL) | 0x100000001ULL);
     UInt1024 full_width_dividend = *dividend;
-    gint::detail::integer_test_access<1024, unsigned>::limb(full_width_dividend, UInt1024::limbs - 1) |= UINT64_C(1) << 63;
+    using Access = gint::detail::integer_test_access<1024, unsigned>;
+    Access::set_limb(
+        full_width_dividend, UInt1024::limbs - 1, Access::limb(full_width_dividend, UInt1024::limbs - 1) | (UINT64_C(1) << 63));
 #if defined(__clang__)
     [[clang::always_inline]]
 #endif
@@ -275,9 +525,10 @@ gint_perf_divmod512_dense4(gint::divmod_result<UInt512> * result, const UInt512 
 {
     using Access = gint::detail::integer_test_access<512, unsigned>;
     UInt512 wide_divisor(*divisor);
-    Access::limb(wide_divisor, gint::UInt256::limbs - 1) |= (UINT64_C(1) << 63) | 1;
+    Access::set_limb(
+        wide_divisor, gint::UInt256::limbs - 1, Access::limb(wide_divisor, gint::UInt256::limbs - 1) | ((UINT64_C(1) << 63) | 1));
     UInt512 full_width_dividend = *dividend;
-    Access::limb(full_width_dividend, UInt512::limbs - 1) |= UINT64_C(1) << 63;
+    Access::set_limb(full_width_dividend, UInt512::limbs - 1, Access::limb(full_width_dividend, UInt512::limbs - 1) | (UINT64_C(1) << 63));
 #if defined(__clang__)
     [[clang::always_inline]]
 #endif

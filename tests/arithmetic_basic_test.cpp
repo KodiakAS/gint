@@ -388,3 +388,31 @@ static_assert(
     constexpr_u64_scalar_add_sub_works<gint::integer<1024, unsigned>, gint::integer<1024, signed>>(),
     "1024-bit U64 scalar carry/borrow must remain constexpr");
 #endif
+
+TEST(WideIntegerArithmetic, Int128WholeWordUpdatesAcrossLimbAndSignBoundaries)
+{
+    using gint::Int128;
+    using gint::UInt128;
+    const UInt128 limb = UInt128(1) << 64;
+    UInt128 value = limb - 1;
+    EXPECT_EQ(value++, limb - 1);
+    EXPECT_EQ(value, limb);
+    EXPECT_EQ(value--, limb);
+    EXPECT_EQ(value, limb - 1);
+    EXPECT_EQ(&++value, &value);
+    EXPECT_EQ(value, limb);
+    EXPECT_EQ(&--value, &value);
+    EXPECT_EQ(value, limb - 1);
+
+    Int128 signed_value = std::numeric_limits<Int128>::max();
+    EXPECT_EQ(++signed_value, std::numeric_limits<Int128>::min());
+    EXPECT_EQ(-signed_value, signed_value);
+    EXPECT_EQ(--signed_value, std::numeric_limits<Int128>::max());
+    value = limb + 1;
+    value *= value;
+    EXPECT_EQ(value, limb * 2 + 1);
+    value += value;
+    EXPECT_EQ(value, limb * 4 + 2);
+    value -= value;
+    EXPECT_EQ(value, 0);
+}

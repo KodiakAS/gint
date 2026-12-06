@@ -544,6 +544,10 @@ def evaluate_contract(functions, contract, architecture, target=None):
                                 name, symbol, instruction["line"], instruction["instruction"]
                             )
                         )
+        required_pattern = requirements.get("required_instruction_pattern", {}).get(architecture)
+        if required_pattern and not any(re.search(required_pattern, item["instruction"]) for item in parsed["instructions"]):
+            violations.append("{0}: no instruction matches {1}".format(name, required_pattern))
+
         forbidden_caller = {
             mnemonic.lower()
             for mnemonic in requirements.get("forbidden_caller_mnemonics", {}).get(architecture, [])
