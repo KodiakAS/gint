@@ -573,8 +573,11 @@ int main() { return 0; }
     endif()
 
     add_gint_unit_test(gint_tests_no_divzero_checks tests/divzero_unchecked_test.cpp 11 "no_divzero_checks.")
-    add_gint_unit_test(gint_tests_no_divzero_checks_fastpaths tests/divzero_unchecked_test.cpp 11
-        "no_divzero_checks_fastpaths." ${GINT_FASTPATH_TEST_ARGS})
+    # GCC already uses this policy in the default unchecked suite.
+    if(CMAKE_CXX_COMPILER_ID MATCHES "Clang")
+        add_gint_unit_test(gint_tests_no_divzero_checks_fastpaths tests/divzero_unchecked_test.cpp 11
+            "no_divzero_checks_fastpaths." ${GINT_FASTPATH_TEST_ARGS})
+    endif()
 
     if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
         foreach(policy IN ITEMS checked unchecked)

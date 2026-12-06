@@ -293,7 +293,7 @@ void exercise_wide_signed_min_division()
     small.limbs[0] = 123;
     Reference wide_divisor_magnitude;
     wide_divisor_magnitude.limbs[0] = 5;
-    wide_divisor_magnitude.limbs[Bits / 64 - 1] = uint64_t(1) << 62;
+    wide_divisor_magnitude.limbs[Bits / 64 - 1] |= uint64_t(1) << 62;
 
     const Int min_value = std::numeric_limits<Int>::min();
     const Int wide_divisor = (Int(1) << (Bits - 2)) + Int(5);
@@ -333,13 +333,43 @@ inline gint::UInt128 uint128_from_reference(const reference_uint<2> & value)
     return (static_cast<uint128_t>(value.limbs[1]) << 64) | value.limbs[0];
 }
 
-inline void exercise_uint128_and_int128_division(const uint8_t * data, size_t size)
+template <size_t LimbCount>
+reference_uint<LimbCount> reference_product(reference_uint<LimbCount> lhs, const reference_uint<LimbCount> & rhs)
+{
+    // Subtract shifted copies of -lhs, independent of the library's limb products.
+    wide_reference_negate(lhs);
+    reference_uint<LimbCount> result;
+    for (size_t bit = 0; bit < LimbCount * 64; ++bit)
+    {
+        if (wide_reference_bit(rhs, bit))
+            result = wide_reference_subtract(result, lhs);
+        wide_reference_shift_left_one(lhs);
+    }
+    return result;
+}
+
+template <size_t LimbCount>
+void verify_product(const reference_uint<LimbCount> & lhs, const reference_uint<LimbCount> & rhs)
+{
+    using UInt = gint::integer<LimbCount * 64, unsigned>;
+    using Int = gint::integer<LimbCount * 64, signed>;
+    const auto product = reference_product(lhs, rhs);
+    require(
+        equal_wide_unsigned_bits(gint_from_reference<UInt>(lhs) * gint_from_reference<UInt>(rhs), product),
+        "unsigned product differs from bitwise oracle");
+    Int assigned = gint_from_reference<Int>(lhs);
+    assigned *= gint_from_reference<Int>(rhs);
+    require(equal_wide_unsigned_bits(UInt(assigned), product), "signed *= differs from bitwise oracle");
+}
+
+inline void exercise_128_arithmetic(const uint8_t * data, size_t size)
 {
     const uint8_t control = input_byte(data, size, 1);
     const uint64_t top_bit = uint64_t(1) << 63;
     const uint64_t next_bit = top_bit >> 1;
     reference_uint<2> dividend = wide_reference_from_input<2>(data, size, 2, 16);
     reference_uint<2> divisor = wide_reference_from_input<2>(data, size, 18, 16);
+    verify_product(dividend, divisor);
     switch (control & 7u)
     {
         case 0:
@@ -388,140 +418,67 @@ inline void exercise_uint128_and_int128_division(const uint8_t * data, size_t si
 }
 
 template <size_t Bits>
-void exercise_wide_division(const uint8_t * data, size_t size)
+void exercise_wide_arithmetic(const uint8_t * data, size_t size)
 {
-    static_assert(Bits == 512 || Bits == 1024, "wide differential division only covers supported large widths");
-    typedef gint::integer<Bits, unsigned> UInt;
-    typedef gint::integer<Bits, signed> Int;
-    typedef reference_uint<Bits / 64> Reference;
-
-    const size_t value_bytes = Bits / 8;
+    using UInt = gint::integer<Bits, unsigned>;
+    using Int = gint::integer<Bits, signed>;
+    constexpr size_t value_bytes = Bits / 8;
+    constexpr size_t limbs = Bits / 64;
     const uint8_t control = input_byte(data, size, 1);
-    const size_t divisor_limbs = 1 + input_byte(data, size, 2 + 2 * value_bytes) % (Bits / 64);
-    const size_t divisor_bytes = divisor_limbs * 8;
+    const auto lhs = wide_reference_from_input<limbs>(data, size, 2, value_bytes);
+    const auto rhs = wide_reference_from_input<limbs>(data, size, 2 + value_bytes, value_bytes);
+    const UInt dividend = gint_from_reference<UInt>(lhs);
+    verify_product(lhs, rhs);
 
-    const UInt dividend = gint_from_input<UInt>(data, size, 2, value_bytes);
-    const Reference ref_dividend = wide_reference_from_input<Bits / 64>(data, size, 2, value_bytes);
-    Reference ref_divisor = wide_reference_from_input<Bits / 64>(data, size, 2 + value_bytes, divisor_bytes);
-    if (ref_divisor.limbs[divisor_limbs - 1] == 0)
-        ref_divisor.limbs[divisor_limbs - 1] = 1;
+    // Preserve the small and full-width 256-bit corpus selectors (1 and 3).
+    const size_t lengths_256[] = {3, 1, 2, 4};
+    const size_t divisor_limbs = Bits == 256 ? lengths_256[control & 3u] : 1 + input_byte(data, size, 2 + 2 * value_bytes) % limbs;
+    auto divisor = rhs;
+    for (size_t i = divisor_limbs; i < limbs; ++i)
+        divisor.limbs[i] = 0;
+    if (divisor.limbs[divisor_limbs - 1] == 0)
+        divisor.limbs[divisor_limbs - 1] = 1;
+    verify_unsigned_division(dividend, gint_from_reference<UInt>(divisor), lhs, divisor);
 
-    verify_unsigned_division(dividend, gint_from_reference<UInt>(ref_divisor), ref_dividend, ref_divisor);
-
-    const UInt signed_dividend_magnitude = gint_from_input<UInt>(data, size, 2, value_bytes, true);
-    const Reference ref_signed_dividend_magnitude = wide_reference_from_input<Bits / 64>(data, size, 2, value_bytes, true);
-    Reference ref_signed_divisor_magnitude = ref_divisor;
-    if (divisor_limbs == Bits / 64)
-    {
-        uint64_t & top = ref_signed_divisor_magnitude.limbs[divisor_limbs - 1];
-        top &= (uint64_t(1) << 63) - 1;
-        if (top == 0)
-            top = 1;
-    }
-
+    auto magnitude = lhs;
+    magnitude.limbs[limbs - 1] &= UINT64_MAX >> 1;
+    divisor.limbs[limbs - 1] &= UINT64_MAX >> 1;
+    if (wide_reference_is_zero(divisor))
+        divisor.limbs[0] = 1;
     const bool dividend_negative = (control & 0x10u) != 0;
     const bool divisor_negative = (control & 0x20u) != 0;
-    Int signed_dividend(signed_dividend_magnitude);
-    Int signed_divisor = gint_from_reference<Int>(ref_signed_divisor_magnitude);
-    if (dividend_negative)
-        signed_dividend = -signed_dividend;
-    if (divisor_negative)
-        signed_divisor = -signed_divisor;
-
+    const Int a = gint_from_reference<Int>(magnitude);
+    const Int b = gint_from_reference<Int>(divisor);
     verify_wide_signed_division(
-        signed_dividend,
-        signed_divisor,
-        make_wide_signed_reference<Bits>(ref_signed_dividend_magnitude, dividend_negative),
-        make_wide_signed_reference<Bits>(ref_signed_divisor_magnitude, divisor_negative));
+        dividend_negative ? -a : a,
+        divisor_negative ? -b : b,
+        make_wide_signed_reference<Bits>(magnitude, dividend_negative),
+        make_wide_signed_reference<Bits>(divisor, divisor_negative));
 
     if ((control & 0x0fu) == 0x0fu)
         exercise_wide_signed_min_division<Bits>();
 }
 
-using signed_reference = wide_signed_reference<256>;
-
-inline void verify_signed_division(
-    const gint::Int256 & dividend,
-    const gint::Int256 & divisor,
-    const signed_reference & ref_dividend,
-    const signed_reference & ref_divisor)
+inline void exercise_arithmetic(const uint8_t * data, size_t size)
 {
-    const reference_divmod_result expected_magnitudes = wide_reference_divmod(ref_dividend.magnitude, ref_divisor.magnitude);
-    const signed_reference expected_quotient
-        = make_wide_signed_reference<256>(expected_magnitudes.quotient, ref_dividend.negative != ref_divisor.negative);
-    const signed_reference expected_remainder = make_wide_signed_reference<256>(expected_magnitudes.remainder, ref_dividend.negative);
-    const gint::divmod_result<gint::Int256> result = gint::divmod(dividend, divisor);
-
-    require(equal_wide_signed_bits(result.quotient, expected_quotient), "signed division quotient differs from bitwise oracle");
-    require(equal_wide_signed_bits(result.remainder, expected_remainder), "signed division remainder differs from bitwise oracle");
-    require(result.quotient == dividend / divisor, "signed divmod quotient differs from operator/");
-    require(result.remainder == dividend % divisor, "signed divmod remainder differs from operator%");
-    require(result.quotient * divisor + result.remainder == dividend, "signed division identity failed");
-    if (result.remainder != gint::Int256(0))
-        require((result.remainder < gint::Int256(0)) == (dividend < gint::Int256(0)), "signed remainder has the wrong sign");
-}
-
-inline void exercise_division(const uint8_t * data, size_t size)
-{
-    exercise_uint128_and_int128_division(data, size);
-    const uint8_t control = input_byte(data, size, 1);
-    const size_t divisor_bytes = (control & 3u) == 1u ? 8u : (control & 3u) == 2u ? 16u : 32u;
-
-    const gint::UInt256 unsigned_dividend = gint_from_input<gint::UInt256>(data, size, 2, 32);
-    gint::UInt256 unsigned_divisor = gint_from_input<gint::UInt256>(data, size, 34, divisor_bytes);
-    const uint256_reference ref_unsigned_dividend = wide_reference_from_input<4>(data, size, 2, 32);
-    uint256_reference ref_unsigned_divisor = wide_reference_from_input<4>(data, size, 34, divisor_bytes);
-    if (wide_reference_is_zero(ref_unsigned_divisor))
+    size_t bits = 64;
+    try
     {
-        unsigned_divisor = 1;
-        ref_unsigned_divisor.limbs[0] = 1;
+        exercise_wide_arithmetic<64>(data, size);
+        bits = 128;
+        exercise_128_arithmetic(data, size);
+        bits = 256;
+        exercise_wide_arithmetic<256>(data, size);
+        bits = (input_byte(data, size, 1) & 0x40u) == 0 ? 512 : 1024;
+        if (bits == 512)
+            exercise_wide_arithmetic<512>(data, size);
+        else
+            exercise_wide_arithmetic<1024>(data, size);
     }
-    verify_unsigned_division(unsigned_dividend, unsigned_divisor, ref_unsigned_dividend, ref_unsigned_divisor);
-
-    // Keep the established 256-bit checks on every input, then alternate the
-    // larger widths to exercise their distinct limb loops and signed wrappers.
-    if ((control & 0x40u) == 0)
-        exercise_wide_division<512>(data, size);
-    else
-        exercise_wide_division<1024>(data, size);
-
-    if (control == 0xffu)
+    catch (const std::exception & error)
     {
-        uint256_reference min_magnitude;
-        min_magnitude.limbs[3] = uint64_t(1) << 63;
-        uint256_reference one;
-        one.limbs[0] = 1;
-        verify_signed_division(
-            std::numeric_limits<gint::Int256>::min(),
-            gint::Int256(-1),
-            make_wide_signed_reference<256>(min_magnitude, true),
-            make_wide_signed_reference<256>(one, true));
-        return;
+        throw std::runtime_error("bits=" + std::to_string(bits) + ": " + error.what());
     }
-
-    const gint::UInt256 signed_dividend_magnitude = gint_from_input<gint::UInt256>(data, size, 2, 32, true);
-    gint::UInt256 signed_divisor_magnitude = gint_from_input<gint::UInt256>(data, size, 34, divisor_bytes, divisor_bytes == 32);
-    const uint256_reference ref_signed_dividend_magnitude = wide_reference_from_input<4>(data, size, 2, 32, true);
-    uint256_reference ref_signed_divisor_magnitude = wide_reference_from_input<4>(data, size, 34, divisor_bytes, divisor_bytes == 32);
-    if (wide_reference_is_zero(ref_signed_divisor_magnitude))
-    {
-        signed_divisor_magnitude = 1;
-        ref_signed_divisor_magnitude.limbs[0] = 1;
-    }
-
-    const bool dividend_negative = (control & 0x10u) != 0;
-    const bool divisor_negative = (control & 0x20u) != 0;
-    gint::Int256 signed_dividend(signed_dividend_magnitude);
-    gint::Int256 signed_divisor(signed_divisor_magnitude);
-    if (dividend_negative)
-        signed_dividend = -signed_dividend;
-    if (divisor_negative)
-        signed_divisor = -signed_divisor;
-    verify_signed_division(
-        signed_dividend,
-        signed_divisor,
-        make_wide_signed_reference<256>(ref_signed_dividend_magnitude, dividend_negative),
-        make_wide_signed_reference<256>(ref_signed_divisor_magnitude, divisor_negative));
 }
 
 inline unsigned reference_digit_value(char character)
@@ -1189,6 +1146,7 @@ inline void exercise_float_conversion(const uint8_t * data, size_t size)
     const float single = float_from_input<float>(data, size, float_offset);
     const double dbl = float_from_input<double>(data, size, float_offset + 6);
     const long double extended = float_from_input<long double>(data, size, float_offset + 16);
+    exercise_float_integer<64>(data, size, single, dbl, extended);
     exercise_float_integer<128>(data, size, single, dbl, extended);
     exercise_float_integer<256>(data, size, single, dbl, extended);
     exercise_float_integer<512>(data, size, single, dbl, extended);
@@ -1203,7 +1161,7 @@ inline void exercise_input(const uint8_t * data, size_t size)
     switch (data[0] % 3u)
     {
         case 0:
-            exercise_division(data, size);
+            exercise_arithmetic(data, size);
             break;
         case 1:
             exercise_parser(data, size);

@@ -747,6 +747,10 @@ TEST(WideIntegerConversion, FromStringRejectsInvalidInput)
     EXPECT_THROW(gint::from_string<gint::UInt128>("12z", 10), std::invalid_argument);
     EXPECT_THROW(gint::from_string<gint::UInt128>("2", 2), std::invalid_argument);
     EXPECT_THROW(gint::from_string<gint::UInt128>("123", 1), std::invalid_argument);
+    EXPECT_THROW(gint::from_string<gint::UInt128>("123", 37), std::invalid_argument);
+    const std::string long_input(200, 'z');
+    EXPECT_THROW(gint::from_string<gint::UInt128>(long_input + "!", 36), std::invalid_argument);
+    EXPECT_THROW(gint::from_string<gint::UInt128>(("!" + long_input).c_str(), 36), std::invalid_argument);
     EXPECT_THROW((gint::from_string<128, unsigned>(nullptr)), std::invalid_argument);
 }
 
