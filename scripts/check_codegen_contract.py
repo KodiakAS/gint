@@ -544,6 +544,14 @@ def evaluate_contract(functions, contract, architecture, target=None):
                                 name, symbol, instruction["line"], instruction["instruction"]
                             )
                         )
+        limits = requirements.get("max_instruction_matches", {}).get(architecture, {})
+        for pattern, limit in limits.items():
+            matches = sum(bool(re.search(pattern, item["instruction"])) for item in parsed["instructions"])
+            if matches > limit:
+                violations.append(
+                    "{0}: {1} matches for {2} exceeds budget {3}".format(name, matches, pattern, limit)
+                )
+
         required_pattern = requirements.get("required_instruction_pattern", {}).get(architecture)
         if required_pattern and not any(re.search(required_pattern, item["instruction"]) for item in parsed["instructions"]):
             violations.append("{0}: no instruction matches {1}".format(name, required_pattern))

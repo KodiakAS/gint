@@ -70,12 +70,6 @@
 #    define GINT_DETAIL_CLANG_FRONTEND 0
 #endif
 
-#if defined(__apple_build_version__)
-#    define GINT_DETAIL_APPLE_CLANG 1
-#else
-#    define GINT_DETAIL_APPLE_CLANG 0
-#endif
-
 #if __cplusplus >= 201402L
 #    define GINT_CONSTEXPR14 constexpr
 #else
@@ -180,6 +174,12 @@
 #define GINT_DETAIL_AARCH64_CLANG_CARRY_BUILTINS \
     (GINT_DETAIL_AARCH64_CLANG && GINT_DETAIL_HAS_BUILTIN(__builtin_addcll) && GINT_DETAIL_HAS_BUILTIN(__builtin_subcll))
 
+#if GINT_DETAIL_X86_64_GCC && !GINT_DETAIL_CLANG_FRONTEND && defined(__GCC_ASM_FLAG_OUTPUTS__)
+#    define GINT_DETAIL_X86_64_FLAG_OUTPUTS 1
+#else
+#    define GINT_DETAIL_X86_64_FLAG_OUTPUTS 0
+#endif
+
 // GCC only exposes the x86_64 carry/borrow intrinsics used below starting in
 // GCC 7. Older supported GCC releases use the scalar __int128 implementation.
 #if !GINT_DETAIL_CLANG_FRONTEND && __GNUC__ < 7
@@ -193,33 +193,17 @@
 #define GINT_LIKELY(x) __builtin_expect(!!(x), 1)
 #define GINT_FORCE_INLINE inline __attribute__((always_inline))
 
-#if GINT_DETAIL_CLANG_FRONTEND
-#    define GINT_CLANG_NOINLINE __attribute__((noinline))
-#else
-#    define GINT_CLANG_NOINLINE
-#endif
-
 #define GINT_NOINLINE __attribute__((noinline))
-#define GINT_COLD __attribute__((cold))
 #define GINT_HIDDEN_VISIBILITY __attribute__((visibility("hidden")))
 
 #define GINT_RESTRICT __restrict
 
-// Internal fast-path index and validation contract:
-// - Add/Sub: x86 carry/borrow intrinsics, AArch64 limb asm, and AArch64
-//   addcll/subcll builtins. Recheck Add/CarryChain64 and Sub/BorrowChain64.
-// - Mul: Mul4 small-operand, x86/GCC U64xU64, and wide single-limb paths.
-//   Recheck Mul/ plus Div/Mod neighbors that consume quotient products.
-// - Shift: AArch64/GCC unsigned wide shift and signed int128 right shift.
-//   Recheck Shift/LeftVariable with Add/Sub neighbors.
-// - Div/Mod: positive-limb, int128, two-limb divisor, quotient multiply,
-//   and large-direct remainder paths. Recheck Div/ and Mod/ together.
+// Avoid expanding multi-limb division and decimal parsing in GCC/x86-64
+// callers. Inlining elsewhere exposes fixed widths and constant divisors.
 #if GINT_DETAIL_X86_64_GCC
-#    define GINT_WIDE_SHIFT_INLINE inline GINT_NOINLINE GINT_COLD
-#    define GINT_WIDE_PARSE_INLINE inline GINT_NOINLINE
+#    define GINT_X86_GCC_OUTLINE inline GINT_NOINLINE
 #else
-#    define GINT_WIDE_SHIFT_INLINE GINT_FORCE_INLINE
-#    define GINT_WIDE_PARSE_INLINE GINT_FORCE_INLINE
+#    define GINT_X86_GCC_OUTLINE GINT_FORCE_INLINE
 #endif
 
 // Encode every user-selectable code-generation/semantic policy in the ABI.
@@ -272,7 +256,7 @@ template <size_t Bits, typename Signed>
 integer<Bits, Signed> parse_string_range(const char * begin, const char * end, unsigned base);
 
 template <unsigned BitsPerDigit, size_t Bits, typename Signed>
-integer<Bits, Signed> parse_power_of_two_range(const char * begin, const char * end);
+integer<Bits, Signed> parse_power_of_two_range(const char * begin, const char * end, bool negative);
 
 template <size_t Bits>
 struct storage_count
@@ -325,18 +309,18 @@ GINT_CONSTEXPR14 GINT_FORCE_INLINE void store_u128(uint64_t * data, unsigned __i
     data[1] = static_cast<uint64_t>(value >> 64);
 }
 
-template <size_t L>
+template <size_t L, size_t First>
 struct limb_difference
 {
     template <typename Storage>
     static constexpr uint64_t eval(const Storage & lhs, const Storage & rhs) noexcept
     {
-        return (lhs.words[L - 1] ^ rhs.words[L - 1]) | limb_difference<L - 1>::eval(lhs, rhs);
+        return (lhs.words[L - 1] ^ rhs.words[L - 1]) | limb_difference<L - 1, First>::eval(lhs, rhs);
     }
 };
 
-template <>
-struct limb_difference<0>
+template <size_t First>
+struct limb_difference<First, First>
 {
     template <typename Storage>
     static constexpr uint64_t eval(const Storage &, const Storage &) noexcept
@@ -348,30 +332,35 @@ struct limb_difference<0>
 // Compute the high 128 bits of a 128x128->256 multiplication using
 // 64x64 partial products. Inlines well on GCC/Clang and maps to umulh
 // on AArch64 and efficient MUL+SHRD sequences on x86_64.
-inline unsigned __int128 mulhi_u128(unsigned __int128 a, unsigned __int128 b) noexcept
+GINT_FORCE_INLINE unsigned __int128
+mulhi_u128(unsigned __int128 a, unsigned __int128 b, uint64_t * low = nullptr, unsigned __int128 upper = 0) noexcept
 {
     const unsigned __int128 a0 = static_cast<uint64_t>(a);
     const unsigned __int128 a1 = a >> 64;
     const unsigned __int128 b0 = static_cast<uint64_t>(b);
     const unsigned __int128 b1 = b >> 64;
+    const unsigned __int128 high = upper + a1 * b1;
     const unsigned __int128 t0 = a0 * b0;
-    const unsigned __int128 t1 = a0 * b1;
-    const unsigned __int128 t2 = a1 * b0;
-    const unsigned __int128 t3 = a1 * b1;
-    const unsigned __int128 mid = (t0 >> 64) + static_cast<uint64_t>(t1) + static_cast<uint64_t>(t2);
-    return t3 + (t1 >> 64) + (t2 >> 64) + (mid >> 64);
+    const unsigned __int128 t1 = a0 * b1 + (t0 >> 64);
+    const unsigned __int128 t2 = a1 * b0 + static_cast<uint64_t>(t1);
+    if (low)
+    {
+        low[0] = static_cast<uint64_t>(t0);
+        low[1] = static_cast<uint64_t>(t2);
+    }
+    return high + (t1 >> 64) + (t2 >> 64);
 }
 
 // Fast high-half multiply for division reciprocal paths where the middle
 // accumulation is proven not to wrap modulo 2^128. Use mulhi_u128 for the
 // general 128x128->256 high-half contract.
-inline unsigned __int128 mulhi_u128_no_middle_wrap(unsigned __int128 a, unsigned __int128 b) noexcept
+inline unsigned __int128 mulhi_u128_no_middle_wrap(unsigned __int128 a, unsigned __int128 b, bool narrow = false) noexcept
 {
     const unsigned __int128 a0 = static_cast<uint64_t>(a);
     const unsigned __int128 a1 = a >> 64;
     const unsigned __int128 b0 = static_cast<uint64_t>(b);
     const unsigned __int128 b1 = b >> 64;
-    const unsigned __int128 t0 = a0 * b0;
+    const unsigned __int128 t0 = narrow ? 0 : a0 * b0;
     const unsigned __int128 t1 = a0 * b1;
     const unsigned __int128 t2 = a1 * b0;
     const unsigned __int128 t3 = a1 * b1;
@@ -385,41 +374,27 @@ GINT_FORCE_INLINE uint64_t divrem_u128_u64(uint64_t low, uint64_t divisor, uint6
     // The high limb on entry must be below the nonzero divisor so the
     // quotient fits in one limb. The returned remainder preserves that bound.
     // A register operand supplies the size in Intel syntax and avoids a spill.
+#    if GINT_DETAIL_X86_64_GCC && !GINT_DETAIL_CLANG_FRONTEND && __GNUC__ >= 8
+    unsigned __int128 pair;
+    __asm__("div{q %[divisor]| %[divisor]}" : "=A"(pair) : "a"(low), "d"(remainder), [divisor] "r"(divisor) : "cc");
+    remainder = static_cast<uint64_t>(pair >> 64);
+    return static_cast<uint64_t>(pair);
+#    else
     __asm__("div{q %[divisor]| %[divisor]}" : "+a"(low), "+d"(remainder) : [divisor] "r"(divisor) : "cc");
     return low;
+#    endif
 }
 #endif
 
-// Add two 64-bit unsigned values and accumulate carry count (0 or 1) into c.
-// Returns the 64-bit sum; c is incremented if overflow occurs.
-inline uint64_t addc64(uint64_t a, uint64_t b, uint64_t & c) noexcept
-{
-    uint64_t s = a + b;
-    c += (s < a);
-    return s;
-}
-
-template <size_t L>
-GINT_CONSTEXPR14 inline void add_limbs_copy_scalar(uint64_t * dst, const uint64_t * lhs, const uint64_t * rhs) noexcept
-{
-    unsigned __int128 carry = 0;
-    for (size_t i = 0; i < L; ++i)
-    {
-        unsigned __int128 sum = static_cast<unsigned __int128>(lhs[i]) + rhs[i] + carry;
-        dst[i] = static_cast<uint64_t>(sum);
-        carry = sum >> 64;
-    }
-}
-
-// With no builtin in C++14 or later, the scalar path also serves runtime calls.
-GINT_FORCE_INLINE constexpr bool use_constexpr_limb_path() noexcept
+// Older GCC can identify a known integral argument during constant evaluation.
+GINT_FORCE_INLINE constexpr bool use_constexpr_limb_path(uint64_t word) noexcept
 {
 #if __cplusplus < 201402L
-    return false;
+    return (void)word, false;
 #elif GINT_HAS_IS_CONSTANT_EVALUATED
-    return __builtin_is_constant_evaluated();
+    return (void)word, __builtin_is_constant_evaluated();
 #else
-    return true;
+    return __builtin_constant_p(word);
 #endif
 }
 
@@ -470,224 +445,98 @@ GINT_FORCE_INLINE uint64_t sub_with_borrow(uint64_t lhs, uint64_t rhs, limb_carr
 #endif
 
 template <size_t L, bool Subtract>
-GINT_FORCE_INLINE void add_sub_limbs_copy_runtime(uint64_t * dst, const uint64_t * lhs, const uint64_t * rhs) noexcept
+GINT_FORCE_INLINE void add_sub_runtime(uint64_t * dst, const uint64_t * lhs, const uint64_t * rhs) noexcept
 {
+#if GINT_DETAIL_AARCH64_GCC && GINT_ENABLE_AARCH64_LIMB_ASM
+    if (L >= 4)
+    {
+        uint64_t bit = 0;
+        for (size_t i = 0; i < L; i += 4)
+        {
+            if (!Subtract)
+                __asm__("cmp %[bit], #1\n\t"
+                        "adcs %0, %5, %x9\n\t"
+                        "adcs %1, %6, %x10\n\t"
+                        "adcs %2, %7, %x11\n\t"
+                        "adcs %3, %8, %x12\n\t"
+                        "cset %[bit], cs"
+                        : "=&r"(dst[i + 0]), "=&r"(dst[i + 1]), "=&r"(dst[i + 2]), "=&r"(dst[i + 3]), [bit] "+r"(bit)
+                        : "r"(lhs[i + 0]),
+                          "r"(lhs[i + 1]),
+                          "r"(lhs[i + 2]),
+                          "r"(lhs[i + 3]),
+                          "rZ"(rhs[i + 0]),
+                          "rZ"(rhs[i + 1]),
+                          "rZ"(rhs[i + 2]),
+                          "rZ"(rhs[i + 3])
+                        : "cc");
+            else
+                __asm__("cmp xzr, %[bit]\n\t"
+                        "sbcs %0, %5, %x9\n\t"
+                        "sbcs %1, %6, %x10\n\t"
+                        "sbcs %2, %7, %x11\n\t"
+                        "sbcs %3, %8, %x12\n\t"
+                        "cset %[bit], cc"
+                        : "=&r"(dst[i + 0]), "=&r"(dst[i + 1]), "=&r"(dst[i + 2]), "=&r"(dst[i + 3]), [bit] "+r"(bit)
+                        : "r"(lhs[i + 0]),
+                          "r"(lhs[i + 1]),
+                          "r"(lhs[i + 2]),
+                          "r"(lhs[i + 3]),
+                          "rZ"(rhs[i + 0]),
+                          "rZ"(rhs[i + 1]),
+                          "rZ"(rhs[i + 2]),
+                          "rZ"(rhs[i + 3])
+                        : "cc");
+        }
+        return;
+    }
+#elif GINT_DETAIL_X86_64_GCC && GINT_DETAIL_X86_64_CARRY_INTRINSICS
+    if (L == 4)
+    {
+        uint64_t x0 = lhs[0], x1 = lhs[1], x2 = lhs[2], x3 = lhs[3];
+        if (!Subtract)
+            __asm__("{addq %4, %0|add %0, %4}\n\t"
+                    "{adcq %5, %1|adc %1, %5}\n\t"
+                    "{adcq %6, %2|adc %2, %6}\n\t"
+                    "{adcq %7, %3|adc %3, %7}"
+                    : "+&r"(x0), "+&r"(x1), "+&r"(x2), "+r"(x3)
+                    : "rm"(rhs[0]), "rm"(rhs[1]), "rm"(rhs[2]), "rm"(rhs[3])
+                    : "cc");
+        else
+            __asm__("{subq %4, %0|sub %0, %4}\n\t"
+                    "{sbbq %5, %1|sbb %1, %5}\n\t"
+                    "{sbbq %6, %2|sbb %2, %6}\n\t"
+                    "{sbbq %7, %3|sbb %3, %7}"
+                    : "+&r"(x0), "+&r"(x1), "+&r"(x2), "+r"(x3)
+                    : "rm"(rhs[0]), "rm"(rhs[1]), "rm"(rhs[2]), "rm"(rhs[3])
+                    : "cc");
+        dst[0] = x0;
+        dst[1] = x1;
+        dst[2] = x2;
+        dst[3] = x3;
+        return;
+    }
+#endif
     limb_carry_type carry = 0;
     for (size_t i = 0; i < L; ++i)
-        dst[i] = Subtract ? sub_with_borrow(lhs[i], rhs[i], carry) : add_with_carry(lhs[i], rhs[i], carry);
-}
-
-template <size_t L>
-GINT_FORCE_INLINE void add_limbs_copy_runtime(uint64_t * dst, const uint64_t * lhs, const uint64_t * rhs) noexcept
-{
-    add_sub_limbs_copy_runtime<L, false>(dst, lhs, rhs);
-}
-
-template <>
-GINT_FORCE_INLINE void add_limbs_copy_runtime<1>(uint64_t * dst, const uint64_t * lhs, const uint64_t * rhs) noexcept
-{
-    dst[0] = lhs[0] + rhs[0];
-}
-
-template <>
-GINT_FORCE_INLINE void add_limbs_copy_runtime<4>(uint64_t * dst, const uint64_t * lhs, const uint64_t * rhs) noexcept
-{
-#if GINT_DETAIL_X86_64_CLANG && GINT_DETAIL_X86_64_CARRY_INTRINSICS
-    unsigned long long r0;
-    unsigned long long r1;
-    unsigned long long r2;
-    unsigned long long r3;
-    unsigned char c = _addcarry_u64(0, static_cast<unsigned long long>(lhs[0]), static_cast<unsigned long long>(rhs[0]), &r0);
-    c = _addcarry_u64(c, static_cast<unsigned long long>(lhs[1]), static_cast<unsigned long long>(rhs[1]), &r1);
-    c = _addcarry_u64(c, static_cast<unsigned long long>(lhs[2]), static_cast<unsigned long long>(rhs[2]), &r2);
-    _addcarry_u64(c, static_cast<unsigned long long>(lhs[3]), static_cast<unsigned long long>(rhs[3]), &r3);
-    dst[0] = static_cast<uint64_t>(r0);
-    dst[1] = static_cast<uint64_t>(r1);
-    dst[2] = static_cast<uint64_t>(r2);
-    dst[3] = static_cast<uint64_t>(r3);
-    return;
-#elif GINT_ARCH_AARCH64 && GINT_ENABLE_AARCH64_LIMB_ASM
-    __asm__ __volatile__("ldp x8, x9, [%[lhs]]\n\t"
-                         "ldp x10, x11, [%[lhs], #16]\n\t"
-                         "ldp x12, x13, [%[rhs]]\n\t"
-                         "ldp x14, x15, [%[rhs], #16]\n\t"
-                         "adds x8, x8, x12\n\t"
-                         "adcs x9, x9, x13\n\t"
-                         "adcs x10, x10, x14\n\t"
-                         "adc  x11, x11, x15\n\t"
-                         "stp x8, x9, [%[dst]]\n\t"
-                         "stp x10, x11, [%[dst], #16]"
-                         :
-                         : [dst] "r"(dst), [lhs] "r"(lhs), [rhs] "r"(rhs)
-                         : "x8", "x9", "x10", "x11", "x12", "x13", "x14", "x15", "cc", "memory");
-    return;
-#endif
-    using u128 = unsigned __int128;
-    const u128 lo_a = (u128(lhs[1]) << 64) | lhs[0];
-    const u128 lo_b = (u128(rhs[1]) << 64) | rhs[0];
-    const u128 hi_a = (u128(lhs[3]) << 64) | lhs[2];
-    const u128 hi_b = (u128(rhs[3]) << 64) | rhs[2];
-
-    const u128 lo_sum = lo_a + lo_b;
-    const u128 carry = lo_sum < lo_a;
-    const u128 hi_sum = hi_a + hi_b + carry;
-
-    dst[0] = static_cast<uint64_t>(lo_sum);
-    dst[1] = static_cast<uint64_t>(lo_sum >> 64);
-    dst[2] = static_cast<uint64_t>(hi_sum);
-    dst[3] = static_cast<uint64_t>(hi_sum >> 64);
-}
-
-template <size_t L>
-GINT_CONSTEXPR14 inline void add_limbs_copy(uint64_t * dst, const uint64_t * lhs, const uint64_t * rhs) noexcept
-{
-    if (use_constexpr_limb_path())
-        add_limbs_copy_scalar<L>(dst, lhs, rhs);
-    else
-        add_limbs_copy_runtime<L>(dst, lhs, rhs);
-}
-
-template <size_t L>
-GINT_CONSTEXPR14 inline void add_limbs(uint64_t * lhs, const uint64_t * rhs) noexcept
-{
-    add_limbs_copy<L>(lhs, lhs, rhs);
-}
-
-template <size_t L>
-GINT_CONSTEXPR14 inline void sub_limbs_copy_scalar(uint64_t * dst, const uint64_t * lhs, const uint64_t * rhs) noexcept
-{
-    unsigned __int128 borrow = 0;
-    for (size_t i = 0; i < L; ++i)
     {
-        unsigned __int128 lhs_i = lhs[i];
-        unsigned __int128 subtrahend = static_cast<unsigned __int128>(rhs[i]) + borrow;
-        dst[i] = static_cast<uint64_t>(lhs_i - subtrahend);
-        borrow = lhs_i < subtrahend;
+        dst[i] = Subtract ? sub_with_borrow(lhs[i], rhs[i], carry) : add_with_carry(lhs[i], rhs[i], carry);
     }
 }
 
-template <size_t L>
-GINT_FORCE_INLINE void sub_limbs_copy_runtime(uint64_t * dst, const uint64_t * lhs, const uint64_t * rhs) noexcept
+template <size_t L, bool Subtract>
+GINT_CONSTEXPR14 GINT_FORCE_INLINE void add_sub_limbs(uint64_t * dst, const uint64_t * lhs, const uint64_t * rhs) noexcept
 {
-    add_sub_limbs_copy_runtime<L, true>(dst, lhs, rhs);
-}
-
-template <>
-GINT_FORCE_INLINE void sub_limbs_copy_runtime<4>(uint64_t * dst, const uint64_t * lhs, const uint64_t * rhs) noexcept
-{
-#if GINT_DETAIL_X86_64_CARRY_INTRINSICS
-    unsigned long long r0;
-    unsigned long long r1;
-    unsigned long long r2;
-    unsigned long long r3;
-    unsigned char b = _subborrow_u64(0, static_cast<unsigned long long>(lhs[0]), static_cast<unsigned long long>(rhs[0]), &r0);
-    b = _subborrow_u64(b, static_cast<unsigned long long>(lhs[1]), static_cast<unsigned long long>(rhs[1]), &r1);
-    b = _subborrow_u64(b, static_cast<unsigned long long>(lhs[2]), static_cast<unsigned long long>(rhs[2]), &r2);
-    _subborrow_u64(b, static_cast<unsigned long long>(lhs[3]), static_cast<unsigned long long>(rhs[3]), &r3);
-    dst[0] = static_cast<uint64_t>(r0);
-    dst[1] = static_cast<uint64_t>(r1);
-    dst[2] = static_cast<uint64_t>(r2);
-    dst[3] = static_cast<uint64_t>(r3);
-    return;
-#elif GINT_ARCH_AARCH64 && GINT_ENABLE_AARCH64_LIMB_ASM
-    __asm__ __volatile__("ldp x8, x9, [%[lhs]]\n\t"
-                         "ldp x10, x11, [%[lhs], #16]\n\t"
-                         "ldp x12, x13, [%[rhs]]\n\t"
-                         "ldp x14, x15, [%[rhs], #16]\n\t"
-                         "subs x8, x8, x12\n\t"
-                         "sbcs x9, x9, x13\n\t"
-                         "sbcs x10, x10, x14\n\t"
-                         "sbc  x11, x11, x15\n\t"
-                         "stp x8, x9, [%[dst]]\n\t"
-                         "stp x10, x11, [%[dst], #16]"
-                         :
-                         : [dst] "r"(dst), [lhs] "r"(lhs), [rhs] "r"(rhs)
-                         : "x8", "x9", "x10", "x11", "x12", "x13", "x14", "x15", "cc", "memory");
-    return;
-#endif
-    using u128 = unsigned __int128;
-    const u128 lo_a = (u128(lhs[1]) << 64) | lhs[0];
-    const u128 lo_b = (u128(rhs[1]) << 64) | rhs[0];
-    const u128 hi_a = (u128(lhs[3]) << 64) | lhs[2];
-    const u128 hi_b = (u128(rhs[3]) << 64) | rhs[2];
-
-    const u128 lo_diff = lo_a - lo_b;
-    const u128 borrow = lo_a < lo_b;
-    const u128 hi_diff = hi_a - hi_b - borrow;
-
-    dst[0] = static_cast<uint64_t>(lo_diff);
-    dst[1] = static_cast<uint64_t>(lo_diff >> 64);
-    dst[2] = static_cast<uint64_t>(hi_diff);
-    dst[3] = static_cast<uint64_t>(hi_diff >> 64);
-}
-
-template <size_t L>
-GINT_CONSTEXPR14 inline void sub_limbs_copy(uint64_t * dst, const uint64_t * lhs, const uint64_t * rhs) noexcept
-{
-    if (use_constexpr_limb_path())
-        sub_limbs_copy_scalar<L>(dst, lhs, rhs);
-    else
-        sub_limbs_copy_runtime<L>(dst, lhs, rhs);
-}
-
-template <size_t L>
-GINT_CONSTEXPR14 inline void sub_limbs(uint64_t * lhs, const uint64_t * rhs) noexcept
-{
-    sub_limbs_copy<L>(lhs, lhs, rhs);
-}
-
-template <size_t L>
-GINT_CONSTEXPR14 GINT_FORCE_INLINE void
-bit_and_limbs(uint64_t * GINT_RESTRICT dst, const uint64_t * GINT_RESTRICT lhs, const uint64_t * GINT_RESTRICT rhs) noexcept
-{
+    if (L > 1 && !use_constexpr_limb_path(lhs[0] ^ rhs[0]))
+        return add_sub_runtime<L, Subtract>(dst, lhs, rhs);
+    unsigned __int128 carry = 0;
     for (size_t i = 0; i < L; ++i)
-        dst[i] = lhs[i] & rhs[i];
-}
-
-template <>
-GINT_CONSTEXPR14 GINT_FORCE_INLINE void
-bit_and_limbs<4>(uint64_t * GINT_RESTRICT dst, const uint64_t * GINT_RESTRICT lhs, const uint64_t * GINT_RESTRICT rhs) noexcept
-{
-    dst[0] = lhs[0] & rhs[0];
-    dst[1] = lhs[1] & rhs[1];
-    dst[2] = lhs[2] & rhs[2];
-    dst[3] = lhs[3] & rhs[3];
-}
-
-template <size_t L>
-GINT_CONSTEXPR14 GINT_FORCE_INLINE void
-bit_or_limbs(uint64_t * GINT_RESTRICT dst, const uint64_t * GINT_RESTRICT lhs, const uint64_t * GINT_RESTRICT rhs) noexcept
-{
-    for (size_t i = 0; i < L; ++i)
-        dst[i] = lhs[i] | rhs[i];
-}
-
-template <>
-GINT_CONSTEXPR14 GINT_FORCE_INLINE void
-bit_or_limbs<4>(uint64_t * GINT_RESTRICT dst, const uint64_t * GINT_RESTRICT lhs, const uint64_t * GINT_RESTRICT rhs) noexcept
-{
-    dst[0] = lhs[0] | rhs[0];
-    dst[1] = lhs[1] | rhs[1];
-    dst[2] = lhs[2] | rhs[2];
-    dst[3] = lhs[3] | rhs[3];
-}
-
-template <size_t L>
-GINT_CONSTEXPR14 GINT_FORCE_INLINE void
-bit_xor_limbs(uint64_t * GINT_RESTRICT dst, const uint64_t * GINT_RESTRICT lhs, const uint64_t * GINT_RESTRICT rhs) noexcept
-{
-    for (size_t i = 0; i < L; ++i)
-        dst[i] = lhs[i] ^ rhs[i];
-}
-
-template <>
-GINT_CONSTEXPR14 GINT_FORCE_INLINE void
-bit_xor_limbs<4>(uint64_t * GINT_RESTRICT dst, const uint64_t * GINT_RESTRICT lhs, const uint64_t * GINT_RESTRICT rhs) noexcept
-{
-    dst[0] = lhs[0] ^ rhs[0];
-    dst[1] = lhs[1] ^ rhs[1];
-    dst[2] = lhs[2] ^ rhs[2];
-    dst[3] = lhs[3] ^ rhs[3];
+    {
+        const unsigned __int128 x = lhs[i];
+        const unsigned __int128 y = rhs[i] + carry;
+        dst[i] = static_cast<uint64_t>(Subtract ? x - y : x + y);
+        carry = Subtract ? x < y : (x + y) >> 64;
+    }
 }
 
 enum class bitwise_op
@@ -697,70 +546,6 @@ enum class bitwise_op
     bit_or,
     bit_xor
 };
-
-template <bitwise_op Op, size_t N>
-GINT_CONSTEXPR14 GINT_FORCE_INLINE void
-bitwise_limbs(uint64_t * GINT_RESTRICT dst, const uint64_t * GINT_RESTRICT lhs, const uint64_t * GINT_RESTRICT rhs) noexcept
-{
-    if (Op == bitwise_op::bit_and)
-        bit_and_limbs<N>(dst, lhs, rhs);
-    else if (Op == bitwise_op::bit_or)
-        bit_or_limbs<N>(dst, lhs, rhs);
-    else
-        bit_xor_limbs<N>(dst, lhs, rhs);
-}
-
-GINT_FORCE_INLINE void mul_limbs4_by_limb(uint64_t * GINT_RESTRICT res, const uint64_t * GINT_RESTRICT lhs, uint64_t rhs) noexcept
-{
-    using u128 = unsigned __int128;
-    u128 cur = u128(lhs[0]) * rhs;
-    res[0] = static_cast<uint64_t>(cur);
-    cur = u128(lhs[1]) * rhs + (cur >> 64);
-    res[1] = static_cast<uint64_t>(cur);
-    cur = u128(lhs[2]) * rhs + (cur >> 64);
-    res[2] = static_cast<uint64_t>(cur);
-    cur = u128(lhs[3]) * rhs + (cur >> 64);
-    res[3] = static_cast<uint64_t>(cur);
-}
-
-GINT_FORCE_INLINE void
-mul_limbs4_by_2limb(uint64_t * GINT_RESTRICT res, const uint64_t * GINT_RESTRICT lhs, uint64_t rhs0, uint64_t rhs1) noexcept
-{
-    using u128 = unsigned __int128;
-
-    const u128 p00 = u128(lhs[0]) * rhs0;
-    res[0] = static_cast<uint64_t>(p00);
-    u128 carry = p00 >> 64;
-
-    {
-        const u128 p10 = u128(lhs[1]) * rhs0;
-        const u128 p01 = u128(lhs[0]) * rhs1;
-        uint64_t c = 0;
-        uint64_t lo = addc64(static_cast<uint64_t>(carry), static_cast<uint64_t>(p10), c);
-        lo = addc64(lo, static_cast<uint64_t>(p01), c);
-        res[1] = lo;
-        carry = (carry >> 64) + (p10 >> 64) + (p01 >> 64) + c;
-    }
-
-    {
-        const u128 p20 = u128(lhs[2]) * rhs0;
-        const u128 p11 = u128(lhs[1]) * rhs1;
-        uint64_t c = 0;
-        uint64_t lo = addc64(static_cast<uint64_t>(carry), static_cast<uint64_t>(p20), c);
-        lo = addc64(lo, static_cast<uint64_t>(p11), c);
-        res[2] = lo;
-        carry = (carry >> 64) + (p20 >> 64) + (p11 >> 64) + c;
-    }
-
-    {
-        const u128 p30 = u128(lhs[3]) * rhs0;
-        const u128 p21 = u128(lhs[2]) * rhs1;
-        uint64_t c = 0;
-        uint64_t lo = addc64(static_cast<uint64_t>(carry), static_cast<uint64_t>(p30), c);
-        lo = addc64(lo, static_cast<uint64_t>(p21), c);
-        res[3] = lo;
-    }
-}
 
 // The fixed chain writes every limb and also permits dst == lhs.
 template <size_t L, bool Subtract>
@@ -777,603 +562,84 @@ GINT_CONSTEXPR14 GINT_FORCE_INLINE void scalar_add_sub_loop(uint64_t * dst, cons
 }
 
 template <size_t L, bool Subtract>
-GINT_FORCE_INLINE void scalar_add_sub_runtime(uint64_t * dst, const uint64_t * lhs, uint64_t rhs) noexcept
+GINT_FORCE_INLINE void scalar_add_sub_runtime(uint64_t * dst, const uint64_t * lhs, uint64_t rhs, uint64_t extend) noexcept
 {
-    scalar_add_sub_loop<L, Subtract>(dst, lhs, rhs);
-}
-
-#if GINT_ARCH_AARCH64 && GINT_ENABLE_AARCH64_LIMB_ASM
-// Early-clobber keeps LDP outputs separate from the source pointer and scalar input.
-
-template <>
-GINT_FORCE_INLINE void scalar_add_sub_runtime<4, false>(uint64_t * dst, const uint64_t * lhs, uint64_t rhs) noexcept
-{
-    __asm__("ldp  %0, %1, [%[src], #0]\n\t"
-            "ldp  %2, %3, [%[src], #16]\n\t"
-            "adds %0, %0, %[rhs]\n\t"
-            "adcs %1, %1, xzr\n\t"
-            "adcs %2, %2, xzr\n\t"
-            "adc  %3, %3, xzr\n\t"
-            : "=&r"(dst[0]), "=&r"(dst[1]), "=&r"(dst[2]), "=&r"(dst[3])
-            : [src] "r"(lhs), [rhs] "r"(rhs), "m"(*reinterpret_cast<const uint64_t(*)[4]>(lhs))
-            : "cc");
-}
-
-template <>
-GINT_FORCE_INLINE void scalar_add_sub_runtime<4, true>(uint64_t * dst, const uint64_t * lhs, uint64_t rhs) noexcept
-{
-    __asm__("ldp  %0, %1, [%[src], #0]\n\t"
-            "ldp  %2, %3, [%[src], #16]\n\t"
-            "subs %0, %0, %[rhs]\n\t"
-            "sbcs %1, %1, xzr\n\t"
-            "sbcs %2, %2, xzr\n\t"
-            "sbc  %3, %3, xzr\n\t"
-            : "=&r"(dst[0]), "=&r"(dst[1]), "=&r"(dst[2]), "=&r"(dst[3])
-            : [src] "r"(lhs), [rhs] "r"(rhs), "m"(*reinterpret_cast<const uint64_t(*)[4]>(lhs))
-            : "cc");
-}
-
-template <>
-GINT_FORCE_INLINE void scalar_add_sub_runtime<8, false>(uint64_t * dst, const uint64_t * lhs, uint64_t rhs) noexcept
-{
-    __asm__("ldp  %0, %1, [%[src], #0]\n\t"
-            "ldp  %2, %3, [%[src], #16]\n\t"
-            "ldp  %4, %5, [%[src], #32]\n\t"
-            "ldp  %6, %7, [%[src], #48]\n\t"
-            "adds %0, %0, %[rhs]\n\t"
-            "adcs %1, %1, xzr\n\t"
-            "adcs %2, %2, xzr\n\t"
-            "adcs %3, %3, xzr\n\t"
-            "adcs %4, %4, xzr\n\t"
-            "adcs %5, %5, xzr\n\t"
-            "adcs %6, %6, xzr\n\t"
-            "adc  %7, %7, xzr\n\t"
-            : "=&r"(dst[0]), "=&r"(dst[1]), "=&r"(dst[2]), "=&r"(dst[3]), "=&r"(dst[4]), "=&r"(dst[5]), "=&r"(dst[6]), "=&r"(dst[7])
-            : [src] "r"(lhs), [rhs] "r"(rhs), "m"(*reinterpret_cast<const uint64_t(*)[8]>(lhs))
-            : "cc");
-}
-
-template <>
-GINT_FORCE_INLINE void scalar_add_sub_runtime<8, true>(uint64_t * dst, const uint64_t * lhs, uint64_t rhs) noexcept
-{
-    __asm__("ldp  %0, %1, [%[src], #0]\n\t"
-            "ldp  %2, %3, [%[src], #16]\n\t"
-            "ldp  %4, %5, [%[src], #32]\n\t"
-            "ldp  %6, %7, [%[src], #48]\n\t"
-            "subs %0, %0, %[rhs]\n\t"
-            "sbcs %1, %1, xzr\n\t"
-            "sbcs %2, %2, xzr\n\t"
-            "sbcs %3, %3, xzr\n\t"
-            "sbcs %4, %4, xzr\n\t"
-            "sbcs %5, %5, xzr\n\t"
-            "sbcs %6, %6, xzr\n\t"
-            "sbc  %7, %7, xzr\n\t"
-            : "=&r"(dst[0]), "=&r"(dst[1]), "=&r"(dst[2]), "=&r"(dst[3]), "=&r"(dst[4]), "=&r"(dst[5]), "=&r"(dst[6]), "=&r"(dst[7])
-            : [src] "r"(lhs), [rhs] "r"(rhs), "m"(*reinterpret_cast<const uint64_t(*)[8]>(lhs))
-            : "cc");
-}
-
-template <>
-GINT_FORCE_INLINE void scalar_add_sub_runtime<16, false>(uint64_t * dst, const uint64_t * lhs, uint64_t rhs) noexcept
-{
-    __asm__("ldp  %0, %1, [%[src], #0]\n\t"
-            "ldp  %2, %3, [%[src], #16]\n\t"
-            "ldp  %4, %5, [%[src], #32]\n\t"
-            "ldp  %6, %7, [%[src], #48]\n\t"
-            "ldp  %8, %9, [%[src], #64]\n\t"
-            "ldp  %10, %11, [%[src], #80]\n\t"
-            "ldp  %12, %13, [%[src], #96]\n\t"
-            "ldp  %14, %15, [%[src], #112]\n\t"
-            "adds %0, %0, %[rhs]\n\t"
-            "adcs %1, %1, xzr\n\t"
-            "adcs %2, %2, xzr\n\t"
-            "adcs %3, %3, xzr\n\t"
-            "adcs %4, %4, xzr\n\t"
-            "adcs %5, %5, xzr\n\t"
-            "adcs %6, %6, xzr\n\t"
-            "adcs %7, %7, xzr\n\t"
-            "adcs %8, %8, xzr\n\t"
-            "adcs %9, %9, xzr\n\t"
-            "adcs %10, %10, xzr\n\t"
-            "adcs %11, %11, xzr\n\t"
-            "adcs %12, %12, xzr\n\t"
-            "adcs %13, %13, xzr\n\t"
-            "adcs %14, %14, xzr\n\t"
-            "adc  %15, %15, xzr\n\t"
-            : "=&r"(dst[0]),
-              "=&r"(dst[1]),
-              "=&r"(dst[2]),
-              "=&r"(dst[3]),
-              "=&r"(dst[4]),
-              "=&r"(dst[5]),
-              "=&r"(dst[6]),
-              "=&r"(dst[7]),
-              "=&r"(dst[8]),
-              "=&r"(dst[9]),
-              "=&r"(dst[10]),
-              "=&r"(dst[11]),
-              "=&r"(dst[12]),
-              "=&r"(dst[13]),
-              "=&r"(dst[14]),
-              "=&r"(dst[15])
-            : [src] "r"(lhs), [rhs] "r"(rhs), "m"(*reinterpret_cast<const uint64_t(*)[16]>(lhs))
-            : "cc");
-}
-
-template <>
-GINT_FORCE_INLINE void scalar_add_sub_runtime<16, true>(uint64_t * dst, const uint64_t * lhs, uint64_t rhs) noexcept
-{
-    __asm__("ldp  %0, %1, [%[src], #0]\n\t"
-            "ldp  %2, %3, [%[src], #16]\n\t"
-            "ldp  %4, %5, [%[src], #32]\n\t"
-            "ldp  %6, %7, [%[src], #48]\n\t"
-            "ldp  %8, %9, [%[src], #64]\n\t"
-            "ldp  %10, %11, [%[src], #80]\n\t"
-            "ldp  %12, %13, [%[src], #96]\n\t"
-            "ldp  %14, %15, [%[src], #112]\n\t"
-            "subs %0, %0, %[rhs]\n\t"
-            "sbcs %1, %1, xzr\n\t"
-            "sbcs %2, %2, xzr\n\t"
-            "sbcs %3, %3, xzr\n\t"
-            "sbcs %4, %4, xzr\n\t"
-            "sbcs %5, %5, xzr\n\t"
-            "sbcs %6, %6, xzr\n\t"
-            "sbcs %7, %7, xzr\n\t"
-            "sbcs %8, %8, xzr\n\t"
-            "sbcs %9, %9, xzr\n\t"
-            "sbcs %10, %10, xzr\n\t"
-            "sbcs %11, %11, xzr\n\t"
-            "sbcs %12, %12, xzr\n\t"
-            "sbcs %13, %13, xzr\n\t"
-            "sbcs %14, %14, xzr\n\t"
-            "sbc  %15, %15, xzr\n\t"
-            : "=&r"(dst[0]),
-              "=&r"(dst[1]),
-              "=&r"(dst[2]),
-              "=&r"(dst[3]),
-              "=&r"(dst[4]),
-              "=&r"(dst[5]),
-              "=&r"(dst[6]),
-              "=&r"(dst[7]),
-              "=&r"(dst[8]),
-              "=&r"(dst[9]),
-              "=&r"(dst[10]),
-              "=&r"(dst[11]),
-              "=&r"(dst[12]),
-              "=&r"(dst[13]),
-              "=&r"(dst[14]),
-              "=&r"(dst[15])
-            : [src] "r"(lhs), [rhs] "r"(rhs), "m"(*reinterpret_cast<const uint64_t(*)[16]>(lhs))
-            : "cc");
-}
-
-#elif GINT_DETAIL_X86_64_GCC && !GINT_DETAIL_CLANG_FRONTEND && __GNUC__ >= 5
-template <>
-GINT_FORCE_INLINE void scalar_add_sub_runtime<4, false>(uint64_t * dst, const uint64_t * lhs, uint64_t rhs) noexcept
-{
-    uint64_t words[4] = {lhs[0], lhs[1], lhs[2], lhs[3]};
-    __asm__("{addq %[rhs], %0|add %0, %[rhs]}\n\t"
-            "{adcq $0, %1|adc %1, 0}\n\t"
-            "{adcq $0, %2|adc %2, 0}\n\t"
-            "{adcq $0, %3|adc %3, 0}\n\t"
-            : "+&r"(words[0]), "+&r"(words[1]), "+&r"(words[2]), "+&r"(words[3])
-            : [rhs] "r"(rhs)
-            : "cc");
-    __builtin_memcpy(dst, words, sizeof(words));
-}
-
-template <>
-GINT_FORCE_INLINE void scalar_add_sub_runtime<4, true>(uint64_t * dst, const uint64_t * lhs, uint64_t rhs) noexcept
-{
-    uint64_t words[4] = {lhs[0], lhs[1], lhs[2], lhs[3]};
-    __asm__("{subq %[rhs], %0|sub %0, %[rhs]}\n\t"
-            "{sbbq $0, %1|sbb %1, 0}\n\t"
-            "{sbbq $0, %2|sbb %2, 0}\n\t"
-            "{sbbq $0, %3|sbb %3, 0}\n\t"
-            : "+&r"(words[0]), "+&r"(words[1]), "+&r"(words[2]), "+&r"(words[3])
-            : [rhs] "r"(rhs)
-            : "cc");
-    __builtin_memcpy(dst, words, sizeof(words));
-}
-
-template <>
-GINT_FORCE_INLINE void scalar_add_sub_runtime<8, false>(uint64_t * dst, const uint64_t * lhs, uint64_t rhs) noexcept
-{
-    uint64_t words[8] = {lhs[0], lhs[1], lhs[2], lhs[3], lhs[4], lhs[5], lhs[6], lhs[7]};
-    __asm__("{addq %[rhs], %0|add %0, %[rhs]}\n\t"
-            "{adcq $0, %1|adc %1, 0}\n\t"
-            "{adcq $0, %2|adc %2, 0}\n\t"
-            "{adcq $0, %3|adc %3, 0}\n\t"
-            "{adcq $0, %4|adc %4, 0}\n\t"
-            "{adcq $0, %5|adc %5, 0}\n\t"
-            "{adcq $0, %6|adc %6, 0}\n\t"
-            "{adcq $0, %7|adc %7, 0}\n\t"
-            : "+&r"(words[0]),
-              "+&r"(words[1]),
-              "+&r"(words[2]),
-              "+&r"(words[3]),
-              "+&r"(words[4]),
-              "+&r"(words[5]),
-              "+&r"(words[6]),
-              "+&r"(words[7])
-            : [rhs] "r"(rhs)
-            : "cc");
-    __builtin_memcpy(dst, words, sizeof(words));
-}
-
-template <>
-GINT_FORCE_INLINE void scalar_add_sub_runtime<8, true>(uint64_t * dst, const uint64_t * lhs, uint64_t rhs) noexcept
-{
-    uint64_t words[8] = {lhs[0], lhs[1], lhs[2], lhs[3], lhs[4], lhs[5], lhs[6], lhs[7]};
-    __asm__("{subq %[rhs], %0|sub %0, %[rhs]}\n\t"
-            "{sbbq $0, %1|sbb %1, 0}\n\t"
-            "{sbbq $0, %2|sbb %2, 0}\n\t"
-            "{sbbq $0, %3|sbb %3, 0}\n\t"
-            "{sbbq $0, %4|sbb %4, 0}\n\t"
-            "{sbbq $0, %5|sbb %5, 0}\n\t"
-            "{sbbq $0, %6|sbb %6, 0}\n\t"
-            "{sbbq $0, %7|sbb %7, 0}\n\t"
-            : "+&r"(words[0]),
-              "+&r"(words[1]),
-              "+&r"(words[2]),
-              "+&r"(words[3]),
-              "+&r"(words[4]),
-              "+&r"(words[5]),
-              "+&r"(words[6]),
-              "+&r"(words[7])
-            : [rhs] "r"(rhs)
-            : "cc");
-    __builtin_memcpy(dst, words, sizeof(words));
-}
-
-// Split into two eight-limb chains to fit in GPRs. SETC saves CF as 0 or 1.
-// Adding 255 with ADDB restores CF for the second ADC or SBB chain.
-
-template <>
-GINT_FORCE_INLINE void scalar_add_sub_runtime<16, false>(uint64_t * dst, const uint64_t * lhs, uint64_t rhs) noexcept
-{
-    uint8_t carry;
-    uint64_t words[8] = {lhs[0], lhs[1], lhs[2], lhs[3], lhs[4], lhs[5], lhs[6], lhs[7]};
-    __asm__("{addq %[rhs], %0|add %0, %[rhs]}\n\t"
-            "{adcq $0, %1|adc %1, 0}\n\t"
-            "{adcq $0, %2|adc %2, 0}\n\t"
-            "{adcq $0, %3|adc %3, 0}\n\t"
-            "{adcq $0, %4|adc %4, 0}\n\t"
-            "{adcq $0, %5|adc %5, 0}\n\t"
-            "{adcq $0, %6|adc %6, 0}\n\t"
-            "{adcq $0, %7|adc %7, 0}\n\t"
-            "setc %[carry]"
-            : "+&r"(words[0]),
-              "+&r"(words[1]),
-              "+&r"(words[2]),
-              "+&r"(words[3]),
-              "+&r"(words[4]),
-              "+&r"(words[5]),
-              "+&r"(words[6]),
-              "+&r"(words[7]),
-              [carry] "=q"(carry)
-            : [rhs] "r"(rhs)
-            : "cc");
-    __builtin_memcpy(dst, words, sizeof(words));
-
-    uint64_t upper[8] = {lhs[8], lhs[9], lhs[10], lhs[11], lhs[12], lhs[13], lhs[14], lhs[15]};
-    __asm__("{addb $-1, %[carry]|add %[carry], -1}\n\t"
-            "{adcq $0, %0|adc %0, 0}\n\t"
-            "{adcq $0, %1|adc %1, 0}\n\t"
-            "{adcq $0, %2|adc %2, 0}\n\t"
-            "{adcq $0, %3|adc %3, 0}\n\t"
-            "{adcq $0, %4|adc %4, 0}\n\t"
-            "{adcq $0, %5|adc %5, 0}\n\t"
-            "{adcq $0, %6|adc %6, 0}\n\t"
-            "{adcq $0, %7|adc %7, 0}\n\t"
-            : "+&r"(upper[0]),
-              "+&r"(upper[1]),
-              "+&r"(upper[2]),
-              "+&r"(upper[3]),
-              "+&r"(upper[4]),
-              "+&r"(upper[5]),
-              "+&r"(upper[6]),
-              "+&r"(upper[7]),
-              [carry] "+&q"(carry)
-            :
-            : "cc");
-    __builtin_memcpy(dst + 8, upper, sizeof(upper));
-}
-
-template <>
-GINT_FORCE_INLINE void scalar_add_sub_runtime<16, true>(uint64_t * dst, const uint64_t * lhs, uint64_t rhs) noexcept
-{
-    uint8_t carry;
-    uint64_t words[8] = {lhs[0], lhs[1], lhs[2], lhs[3], lhs[4], lhs[5], lhs[6], lhs[7]};
-    __asm__("{subq %[rhs], %0|sub %0, %[rhs]}\n\t"
-            "{sbbq $0, %1|sbb %1, 0}\n\t"
-            "{sbbq $0, %2|sbb %2, 0}\n\t"
-            "{sbbq $0, %3|sbb %3, 0}\n\t"
-            "{sbbq $0, %4|sbb %4, 0}\n\t"
-            "{sbbq $0, %5|sbb %5, 0}\n\t"
-            "{sbbq $0, %6|sbb %6, 0}\n\t"
-            "{sbbq $0, %7|sbb %7, 0}\n\t"
-            "setc %[carry]"
-            : "+&r"(words[0]),
-              "+&r"(words[1]),
-              "+&r"(words[2]),
-              "+&r"(words[3]),
-              "+&r"(words[4]),
-              "+&r"(words[5]),
-              "+&r"(words[6]),
-              "+&r"(words[7]),
-              [carry] "=q"(carry)
-            : [rhs] "r"(rhs)
-            : "cc");
-    __builtin_memcpy(dst, words, sizeof(words));
-
-    uint64_t upper[8] = {lhs[8], lhs[9], lhs[10], lhs[11], lhs[12], lhs[13], lhs[14], lhs[15]};
-    __asm__("{addb $-1, %[carry]|add %[carry], -1}\n\t"
-            "{sbbq $0, %0|sbb %0, 0}\n\t"
-            "{sbbq $0, %1|sbb %1, 0}\n\t"
-            "{sbbq $0, %2|sbb %2, 0}\n\t"
-            "{sbbq $0, %3|sbb %3, 0}\n\t"
-            "{sbbq $0, %4|sbb %4, 0}\n\t"
-            "{sbbq $0, %5|sbb %5, 0}\n\t"
-            "{sbbq $0, %6|sbb %6, 0}\n\t"
-            "{sbbq $0, %7|sbb %7, 0}\n\t"
-            : "+&r"(upper[0]),
-              "+&r"(upper[1]),
-              "+&r"(upper[2]),
-              "+&r"(upper[3]),
-              "+&r"(upper[4]),
-              "+&r"(upper[5]),
-              "+&r"(upper[6]),
-              "+&r"(upper[7]),
-              [carry] "+&q"(carry)
-            :
-            : "cc");
-    __builtin_memcpy(dst + 8, upper, sizeof(upper));
-}
-#endif
-
-GINT_FORCE_INLINE
-bool mul_limbs4_try_small_operand(
-    uint64_t * GINT_RESTRICT res, const uint64_t * GINT_RESTRICT lhs, const uint64_t * GINT_RESTRICT rhs) noexcept
-{
-#if GINT_GCC_TUNED_PATHS && !GINT_ARCH_X86_64
-    using u128 = unsigned __int128;
-    if ((rhs[1] | rhs[2] | rhs[3]) == 0)
+#if (GINT_ARCH_AARCH64 && GINT_ENABLE_AARCH64_LIMB_ASM) || GINT_DETAIL_X86_64_FLAG_OUTPUTS
+    if (L >= 4)
     {
-        if ((lhs[1] | lhs[2] | lhs[3]) == 0)
-        {
-            u128 p = u128(lhs[0]) * rhs[0];
-            res[0] = static_cast<uint64_t>(p);
-            res[1] = static_cast<uint64_t>(p >> 64);
-            res[2] = 0;
-            res[3] = 0;
-        }
+        uint64_t x0 = lhs[0], x1 = lhs[1], x2 = lhs[2], x3 = lhs[3];
+#    if GINT_ARCH_AARCH64
+        // Independent inputs let the compiler reuse the original value
+        // after a non-mutating operation without copying it first.
+        uint64_t carry;
+        if (!Subtract)
+            __asm__("adds %0, %[a0], %[rhs]\n\t"
+                    "adcs %1, %[a1], %x[extend]\n\t"
+                    "adcs %2, %[a2], %x[extend]\n\t"
+                    "adcs %3, %[a3], %x[extend]\n\t"
+                    "cset %[carry], cs"
+                    : "=&r"(x0), "=&r"(x1), "=&r"(x2), "=&r"(x3), [carry] "=r"(carry)
+                    : [a0] "r"(x0), [a1] "r"(x1), [a2] "r"(x2), [a3] "r"(x3), [extend] "rZ"(extend), [rhs] "r"(rhs)
+                    : "cc");
         else
+            __asm__("subs %0, %[a0], %[rhs]\n\t"
+                    "sbcs %1, %[a1], %x[extend]\n\t"
+                    "sbcs %2, %[a2], %x[extend]\n\t"
+                    "sbcs %3, %[a3], %x[extend]\n\t"
+                    "cset %[carry], cc"
+                    : "=&r"(x0), "=&r"(x1), "=&r"(x2), "=&r"(x3), [carry] "=r"(carry)
+                    : [a0] "r"(x0), [a1] "r"(x1), [a2] "r"(x2), [a3] "r"(x3), [extend] "rZ"(extend), [rhs] "r"(rhs)
+                    : "cc");
+
+#    else
+        unsigned char carry;
+        if (!Subtract)
+            __asm__("{addq %[rhs], %0|add %0, %[rhs]}\n\t"
+                    "{adcq %[extend], %1|adc %1, %[extend]}\n\t"
+                    "{adcq %[extend], %2|adc %2, %[extend]}\n\t"
+                    "{adcq %[extend], %3|adc %3, %[extend]}"
+                    : "+&r"(x0), "+&r"(x1), "+&r"(x2), "+&r"(x3), [carry] "=@ccc"(carry)
+                    : [rhs] "r"(rhs), [extend] "re"(extend)
+                    : "cc");
+        else
+            __asm__("{subq %[rhs], %0|sub %0, %[rhs]}\n\t"
+                    "{sbbq %[extend], %1|sbb %1, %[extend]}\n\t"
+                    "{sbbq %[extend], %2|sbb %2, %[extend]}\n\t"
+                    "{sbbq %[extend], %3|sbb %3, %[extend]}"
+                    : "+&r"(x0), "+&r"(x1), "+&r"(x2), "+&r"(x3), [carry] "=@ccc"(carry)
+                    : [rhs] "r"(rhs), [extend] "re"(extend)
+                    : "cc");
+#    endif
+        dst[0] = x0;
+        dst[1] = x1;
+        dst[2] = x2;
+        dst[3] = x3;
+        if (L > 4)
         {
-            mul_limbs4_by_limb(res, lhs, rhs[0]);
+            // An unsigned block propagates 0 or 1. A negative addend
+            // propagates -1 or 0 and keeps its sign extension only for -1.
+            rhs = extend + carry;
+            extend &= rhs;
+            scalar_add_sub_runtime<(L > 4 ? L - 4 : 4), Subtract>(dst + 4, lhs + 4, rhs, extend);
         }
-        return true;
-    }
-    if ((lhs[1] | lhs[2] | lhs[3]) == 0)
-    {
-        mul_limbs4_by_limb(res, rhs, lhs[0]);
-        return true;
-    }
-    if ((lhs[2] | lhs[3] | rhs[2] | rhs[3]) == 0)
-    {
-        const u128 a0 = lhs[0];
-        const u128 a1 = lhs[1];
-        const u128 b0 = rhs[0];
-        const u128 b1 = rhs[1];
-
-        u128 p00 = a0 * b0;
-        u128 p01 = a0 * b1;
-        u128 p10 = a1 * b0;
-        u128 p11 = a1 * b1;
-
-        res[0] = static_cast<uint64_t>(p00);
-        u128 sum = (p00 >> 64) + static_cast<uint64_t>(p01) + static_cast<uint64_t>(p10);
-        res[1] = static_cast<uint64_t>(sum);
-        u128 carry = sum >> 64;
-
-        u128 high = p11;
-        high += (p01 >> 64);
-        high += (p10 >> 64);
-        high += carry;
-
-        res[2] = static_cast<uint64_t>(high);
-        res[3] = static_cast<uint64_t>(high >> 64);
-        return true;
-    }
-#else
-    (void)res;
-    (void)lhs;
-    (void)rhs;
-#endif
-    return false;
-}
-
-#if GINT_DETAIL_X86_64_GCC
-inline GINT_NOINLINE GINT_COLD void mul_limbs4_u64(uint64_t * GINT_RESTRICT res, uint64_t lhs, uint64_t rhs) noexcept
-{
-    const unsigned __int128 p = static_cast<unsigned __int128>(lhs) * rhs;
-    res[0] = static_cast<uint64_t>(p);
-    res[1] = static_cast<uint64_t>(p >> 64);
-    res[2] = 0;
-    res[3] = 0;
-}
-#endif
-
-// Perform fixed-width multiplication using the generic schoolbook method.
-// Only the low L limbs are retained.
-template <size_t L>
-GINT_FORCE_INLINE void mul_limbs(uint64_t * res, const uint64_t * lhs, const uint64_t * rhs) noexcept
-{
-    // Generic O(n^2) schoolbook multiplication.
-    for (size_t i = 0; i < L; ++i)
-    {
-        unsigned __int128 carry = 0;
-        for (size_t j = 0; j + i < L; ++j)
-        {
-            unsigned __int128 cur = static_cast<unsigned __int128>(res[i + j]) + static_cast<unsigned __int128>(lhs[i]) * rhs[j] + carry;
-            res[i + j] = static_cast<uint64_t>(cur);
-            carry = cur >> 64;
-        }
-    }
-}
-
-GINT_FORCE_INLINE void
-mul_limbs4_general(uint64_t * GINT_RESTRICT res, const uint64_t * GINT_RESTRICT lhs, const uint64_t * GINT_RESTRICT rhs) noexcept
-{
-    using u128 = unsigned __int128;
-#if GINT_ARCH_X86_64
-    const u128 a01 = (u128(lhs[1]) << 64) | lhs[0];
-    const u128 a23 = (u128(lhs[3]) << 64) | lhs[2];
-    const u128 a0 = lhs[0];
-    const u128 a1 = lhs[1];
-
-    const u128 b01 = (u128(rhs[1]) << 64) | rhs[0];
-    const u128 b23 = (u128(rhs[3]) << 64) | rhs[2];
-    const uint64_t b0 = rhs[0];
-    const uint64_t b1 = rhs[1];
-
-    u128 r23 = a23 * b01 + a01 * b23 + a1 * b1;
-    const u128 r01 = a0 * b0;
-    u128 r12 = (r01 >> 64) + (r23 << 64);
-    u128 r12_x = a1 * b0;
-
-    res[0] = static_cast<uint64_t>(r01);
-    res[3] = static_cast<uint64_t>(r23 >> 64);
-
-    const u128 r12_y = a0 * b1;
-    r12_x += r12_y;
-    if (r12_x < r12_y)
-        ++res[3];
-
-    r12 += r12_x;
-    if (r12 < r12_x)
-        ++res[3];
-
-    res[1] = static_cast<uint64_t>(r12);
-    res[2] = static_cast<uint64_t>(r12 >> 64);
-#else
-    const uint64_t a0 = lhs[0], a1 = lhs[1], a2 = lhs[2], a3 = lhs[3];
-    const uint64_t b0 = rhs[0], b1 = rhs[1], b2 = rhs[2], b3 = rhs[3];
-
-    u128 carry = 0;
-
-    {
-        u128 p00 = u128(a0) * b0;
-        u128 lo_acc = u128(static_cast<uint64_t>(carry)) + static_cast<uint64_t>(p00);
-        uint64_t lo = static_cast<uint64_t>(lo_acc);
-        u128 hi_acc = (carry >> 64) + (p00 >> 64) + (lo_acc >> 64);
-        res[0] = lo;
-        carry = hi_acc;
-    }
-
-    {
-        u128 p01 = u128(a0) * b1;
-        u128 p10 = u128(a1) * b0;
-        uint64_t c = 0;
-        uint64_t lo = detail::addc64(static_cast<uint64_t>(carry), static_cast<uint64_t>(p01), c);
-        lo = detail::addc64(lo, static_cast<uint64_t>(p10), c);
-        u128 hi_acc = (carry >> 64) + (p01 >> 64) + (p10 >> 64) + c;
-        res[1] = lo;
-        carry = hi_acc;
-    }
-
-    {
-        u128 p02 = u128(a0) * b2;
-        u128 p11 = u128(a1) * b1;
-        u128 p20 = u128(a2) * b0;
-        uint64_t c = 0;
-        uint64_t lo = detail::addc64(static_cast<uint64_t>(carry), static_cast<uint64_t>(p02), c);
-        lo = detail::addc64(lo, static_cast<uint64_t>(p11), c);
-        lo = detail::addc64(lo, static_cast<uint64_t>(p20), c);
-        u128 hi_acc = (carry >> 64) + (p02 >> 64) + (p11 >> 64) + (p20 >> 64) + c;
-        res[2] = lo;
-        carry = hi_acc;
-    }
-
-    {
-        u128 p03 = u128(a0) * b3;
-        u128 p12 = u128(a1) * b2;
-        u128 p21 = u128(a2) * b1;
-        u128 p30 = u128(a3) * b0;
-        u128 lo_add = u128(static_cast<uint64_t>(p03)) + static_cast<uint64_t>(p12);
-        lo_add += static_cast<uint64_t>(p21);
-        lo_add += static_cast<uint64_t>(p30);
-        u128 lo_acc = u128(static_cast<uint64_t>(carry)) + lo_add;
-        res[3] = static_cast<uint64_t>(lo_acc);
-    }
-#endif
-}
-
-template <>
-GINT_FORCE_INLINE void
-mul_limbs<4>(uint64_t * GINT_RESTRICT res, const uint64_t * GINT_RESTRICT lhs, const uint64_t * GINT_RESTRICT rhs) noexcept
-{
-#if GINT_DETAIL_X86_64_GCC
-    if (GINT_LIKELY((lhs[3] | rhs[3]) == 0 && (lhs[2] | rhs[2] | lhs[1] | rhs[1]) == 0))
-    {
-        mul_limbs4_u64(res, lhs[0], rhs[0]);
         return;
     }
 #endif
-#if GINT_GCC_TUNED_PATHS && !GINT_ARCH_X86_64
-    const bool lhs_above_128 = (lhs[2] | lhs[3]) != 0;
-    const bool rhs_above_128 = (rhs[2] | rhs[3]) != 0;
-    if (GINT_LIKELY(lhs_above_128 && rhs_above_128))
-    {
-        mul_limbs4_general(res, lhs, rhs);
-        return;
-    }
-    if (mul_limbs4_try_small_operand(res, lhs, rhs))
-        return;
-#endif
-    mul_limbs4_general(res, lhs, rhs);
+    if (extend)
+        scalar_add_sub_loop<L, !Subtract>(dst, lhs, -rhs);
+    else
+        scalar_add_sub_loop<L, Subtract>(dst, lhs, rhs);
 }
 
 template <size_t L>
-GINT_NOINLINE bool
-mul_try_single_limb_operand(uint64_t * GINT_RESTRICT res, const uint64_t * GINT_RESTRICT lhs, const uint64_t * GINT_RESTRICT rhs) noexcept;
-
-template <size_t L>
-GINT_FORCE_INLINE void
-mul_limbs_schoolbook_result(uint64_t * GINT_RESTRICT res, const uint64_t * GINT_RESTRICT lhs, const uint64_t * GINT_RESTRICT rhs) noexcept
+GINT_FORCE_INLINE bool fits_u128(const uint64_t * data) noexcept
 {
-    for (size_t i = 0; i < L; ++i)
-        res[i] = 0;
-    mul_limbs<L>(res, lhs, rhs);
-}
-
-template <size_t L>
-GINT_FORCE_INLINE void
-mul_limbs_result(uint64_t * GINT_RESTRICT res, const uint64_t * GINT_RESTRICT lhs, const uint64_t * GINT_RESTRICT rhs) noexcept
-{
-#if !GINT_DETAIL_X86_64_GCC
-    if (L > 4 && GINT_UNLIKELY(lhs[L - 1] == 0 || rhs[L - 1] == 0) && mul_try_single_limb_operand<L>(res, lhs, rhs))
-        return;
-#endif
-    mul_limbs_schoolbook_result<L>(res, lhs, rhs);
-}
-
-template <>
-GINT_FORCE_INLINE void
-mul_limbs_result<4>(uint64_t * GINT_RESTRICT res, const uint64_t * GINT_RESTRICT lhs, const uint64_t * GINT_RESTRICT rhs) noexcept
-{
-    mul_limbs<4>(res, lhs, rhs);
-}
-
-template <size_t L>
-GINT_FORCE_INLINE bool limbs_zero_above(const uint64_t * data, size_t first) noexcept
-{
-    if (data[L - 1] != 0)
+    if (L > 2 && data[L - 1] != 0)
         return false;
-    for (size_t i = first; i < L; ++i)
-        if (data[i] != 0)
-            return false;
-    return true;
+    uint64_t upper = 0;
+    for (size_t i = 2; i + 1 < L; ++i)
+        upper |= data[i];
+    return !upper;
 }
 
 template <size_t L>
@@ -1388,87 +654,98 @@ GINT_FORCE_INLINE void mul_single_limb_product(uint64_t * res, uint64_t lhs, uin
 }
 
 template <size_t L>
-GINT_FORCE_INLINE void mul_limbs_by_limb_result(uint64_t * GINT_RESTRICT res, const uint64_t * GINT_RESTRICT lhs, uint64_t rhs) noexcept
+GINT_FORCE_INLINE void
+mul_limbs_by_limb_result(uint64_t * res, const uint64_t * lhs, uint64_t rhs, uint64_t mask = 0, uint64_t carry = 0) noexcept
 {
-    unsigned __int128 carry = 0;
+    using u128 = unsigned __int128;
     for (size_t i = 0; i < L; ++i)
     {
-        unsigned __int128 cur = static_cast<unsigned __int128>(lhs[i]) * rhs + carry;
+        const u128 cur = u128(lhs[i] ^ mask) * rhs + carry;
         res[i] = static_cast<uint64_t>(cur);
-        carry = cur >> 64;
+        carry = uint64_t(cur >> 64);
     }
 }
 
-template <size_t L>
-GINT_NOINLINE bool
-mul_try_single_limb_operand(uint64_t * GINT_RESTRICT res, const uint64_t * GINT_RESTRICT lhs, const uint64_t * GINT_RESTRICT rhs) noexcept
+template <size_t L, size_t N = L>
+GINT_FORCE_INLINE void
+mul_rows(uint64_t * GINT_RESTRICT res, const uint64_t * GINT_RESTRICT lhs, const uint64_t * GINT_RESTRICT rhs) noexcept
 {
-    if (GINT_UNLIKELY((lhs[L - 1] | rhs[L - 1]) == 0))
+    using u128 = unsigned __int128;
+    mul_limbs_by_limb_result<L>(res, rhs, lhs[0]);
+    for (size_t i = 1; i < N; ++i)
     {
-        uint64_t high_or = 0;
-        for (size_t i = 1; i < L; ++i)
-            high_or |= lhs[i] | rhs[i];
-        if (high_or == 0)
+        u128 carry = 0;
+        for (size_t j = 0; i + j < L; ++j)
         {
-            mul_single_limb_product<L>(res, lhs[0], rhs[0]);
-            return true;
+            const u128 product = u128(lhs[i]) * rhs[j] + res[i + j] + carry;
+            res[i + j] = uint64_t(product);
+            carry = product >> 64;
         }
     }
-    if (limbs_zero_above<L>(rhs, 1))
-    {
-        if (limbs_zero_above<L>(lhs, 1))
-            mul_single_limb_product<L>(res, lhs[0], rhs[0]);
-        else
-            mul_limbs_by_limb_result<L>(res, lhs, rhs[0]);
-        return true;
-    }
-    if (limbs_zero_above<L>(lhs, 1))
-    {
-        mul_limbs_by_limb_result<L>(res, rhs, lhs[0]);
-        return true;
-    }
-    return false;
 }
 
 template <size_t L>
-inline void mul_limb(uint64_t * lhs, uint64_t rhs) noexcept
+GINT_FORCE_INLINE void
+mul_limbs_result(uint64_t * GINT_RESTRICT res, const uint64_t * GINT_RESTRICT lhs, const uint64_t * GINT_RESTRICT rhs) noexcept
 {
-    unsigned __int128 carry = 0;
-    for (size_t i = 0; i < L; ++i)
+    if (GINT_UNLIKELY(!lhs[L - 1] || !rhs[L - 1]))
     {
-        unsigned __int128 cur = static_cast<unsigned __int128>(lhs[i]) * rhs + carry;
-        lhs[i] = static_cast<uint64_t>(cur);
-        carry = cur >> 64;
+        const bool short_lhs = fits_u128<L>(lhs);
+        const bool short_rhs = fits_u128<L>(rhs);
+        if (short_lhs && short_rhs)
+        {
+            using u128 = unsigned __int128;
+            if (!(lhs[1] | rhs[1]))
+                return mul_single_limb_product<L>(res, lhs[0], rhs[0]);
+            const u128 a = (u128(lhs[1]) << 64) | lhs[0];
+            const u128 b = (u128(rhs[1]) << 64) | rhs[0];
+            store_u128(res + 2, mulhi_u128(a, b, res));
+            for (size_t i = 4; i < L; ++i)
+                res[i] = 0;
+            return;
+        }
+        if (short_rhs)
+            return !rhs[1] ? mul_limbs_by_limb_result<L>(res, lhs, rhs[0]) : mul_rows<L, 2>(res, rhs, lhs);
+        if (short_lhs)
+            return !lhs[1] ? mul_limbs_by_limb_result<L>(res, rhs, lhs[0]) : mul_rows<L, 2>(res, lhs, rhs);
     }
+    mul_rows<L>(res, lhs, rhs);
 }
-
-#if GINT_DETAIL_AARCH64_CLANG_CARRY_BUILTINS
-GINT_FORCE_INLINE void mul_limbs4_by_u64_in_place(uint64_t * lhs, uint64_t rhs) noexcept
-{
-    using u128 = unsigned __int128;
-    const u128 p0 = u128(lhs[0]) * rhs;
-    const u128 p1 = u128(lhs[1]) * rhs;
-    const u128 p2 = u128(lhs[2]) * rhs;
-    // Add the aligned product halves with a single carry chain.
-    const uint64_t low[] = {static_cast<uint64_t>(p1), static_cast<uint64_t>(p2), lhs[3] * rhs};
-    const uint64_t high[] = {static_cast<uint64_t>(p0 >> 64), static_cast<uint64_t>(p1 >> 64), static_cast<uint64_t>(p2 >> 64)};
-    lhs[0] = static_cast<uint64_t>(p0);
-    add_limbs_copy_runtime<3>(lhs + 1, low, high);
-}
-#endif
 
 template <>
-GINT_FORCE_INLINE void mul_limb<4>(uint64_t * lhs, uint64_t rhs) noexcept
+GINT_FORCE_INLINE void mul_limbs_result<1>(uint64_t * res, const uint64_t * lhs, const uint64_t * rhs) noexcept
+{
+    res[0] = lhs[0] * rhs[0];
+}
+
+template <>
+GINT_FORCE_INLINE void
+mul_limbs_result<4>(uint64_t * GINT_RESTRICT res, const uint64_t * GINT_RESTRICT lhs, const uint64_t * GINT_RESTRICT rhs) noexcept
 {
     using u128 = unsigned __int128;
-    u128 cur = u128(lhs[0]) * rhs;
-    lhs[0] = static_cast<uint64_t>(cur);
-    cur = u128(lhs[1]) * rhs + (cur >> 64);
-    lhs[1] = static_cast<uint64_t>(cur);
-    cur = u128(lhs[2]) * rhs + (cur >> 64);
-    lhs[2] = static_cast<uint64_t>(cur);
-    cur = u128(lhs[3]) * rhs + (cur >> 64);
-    lhs[3] = static_cast<uint64_t>(cur);
+    if (GINT_DETAIL_X86_64_GCC && GINT_UNLIKELY(!((lhs[1] | rhs[1]) | (lhs[2] | rhs[2]) | (lhs[3] | rhs[3]))))
+        return mul_single_limb_product<4>(res, lhs[0], rhs[0]);
+    const u128 a = (u128(lhs[1]) << 64) | lhs[0];
+    const u128 b = (u128(rhs[1]) << 64) | rhs[0];
+    const u128 ah = (u128(lhs[3]) << 64) | lhs[2];
+    const u128 bh = (u128(rhs[3]) << 64) | rhs[2];
+    u128 upper = 0;
+    if (!GINT_DETAIL_AARCH64_GCC || GINT_LIKELY(bh != 0))
+    {
+        if (GINT_UNLIKELY(GINT_DETAIL_AARCH64_GCC && !(lhs[1] | lhs[2] | lhs[3])))
+            return mul_limbs_by_limb_result<4>(res, rhs, lhs[0]);
+        upper = ah * b + a * bh;
+    }
+    else if (!ah)
+    {
+        if (!(lhs[1] | rhs[1]))
+            return mul_single_limb_product<4>(res, lhs[0], rhs[0]);
+    }
+    else if (!rhs[1])
+        return mul_limbs_by_limb_result<4>(res, lhs, rhs[0]);
+    else
+        upper = ah * b;
+    store_u128(res + 2, mulhi_u128(a, b, res, upper));
 }
 
 } // namespace detail
@@ -1493,7 +770,7 @@ template <size_t Bits, typename Signed>
 struct division_ops;
 
 template <size_t Bits, typename Signed>
-std::string to_base_string(const integer<Bits, Signed> & value, unsigned base, bool uppercase);
+char * write_base(char * end, const integer<Bits, Signed> & value, unsigned base, bool uppercase) noexcept;
 
 struct uninitialized_storage
 {
@@ -1539,17 +816,10 @@ private:
     template <typename T, size_t I>
     static constexpr limb_type limb_from(T v) noexcept
     {
-        // Build the 128-bit two's complement representation of v (sign-extended
-        // to 128 bits if T is signed), then perform a logical right shift. This
-        // avoids implementation-defined behavior of shifting negative signed values.
-        // Bound the shift even for sign-fill limbs where the branch is discarded.
-        typedef __int128 wide_signed;
-        typedef unsigned __int128 wide_unsigned;
-        return I < (sizeof(T) * 8 + 63) / 64
-            ? static_cast<limb_type>(
-                  (detail::is_signed<T>::value ? static_cast<wide_unsigned>(static_cast<wide_signed>(v)) : static_cast<wide_unsigned>(v))
-                  >> ((I % 2) * 64))
-            : (detail::is_signed<T>::value && static_cast<wide_signed>(v) < 0 ? ~0ULL : 0ULL);
+        // Conversion to unsigned __int128 extends the source modulo 2^128.
+        // Higher limbs repeat the sign bit of the original scalar.
+        return I < 2 ? static_cast<limb_type>(static_cast<unsigned __int128>(v) >> ((I % 2) * 64))
+                     : -limb_type(detail::is_signed<T>::value && static_cast<__int128>(v) < 0);
     }
 };
 
@@ -1630,13 +900,6 @@ struct ieee_binary
             return 0;
         return shift < 0 ? significand() >> -shift : u128(significand()) << shift;
     }
-
-    bool has_fractional_bits(int shift) const noexcept
-    {
-        if (shift >= 0)
-            return false;
-        return shift < -fraction_bits ? !is_zero() : (significand() & ((word_type(1) << -shift) - 1)) != 0;
-    }
 };
 
 #if GINT_ARCH_AARCH64 || (GINT_ARCH_X86_64 && defined(__SSE2__))
@@ -1652,9 +915,9 @@ GINT_FORCE_INLINE Float round_i64_to_binary(int64_t value) noexcept
         __asm__ __volatile__("scvtf %d0, %x1" : "=w"(result) : "r"(value) : "memory");
 #    else
     if (ieee_binary<Float>::binary32)
-        __asm__ __volatile__("cvtsi2ss{q %1,%0| %0,%1}" : "=x"(result) : "r"(value) : "memory");
+        __asm__ __volatile__("pxor %0, %0\n\tcvtsi2ss{q %1,%0| %0,%1}" : "=x"(result) : "r"(value) : "memory");
     else
-        __asm__ __volatile__("cvtsi2sd{q %1,%0| %0,%1}" : "=x"(result) : "r"(value) : "memory");
+        __asm__ __volatile__("pxor %0, %0\n\tcvtsi2sd{q %1,%0| %0,%1}" : "=x"(result) : "r"(value) : "memory");
 #    endif
     return result;
 }
@@ -1725,13 +988,10 @@ private:
     using storage_type = detail::integer_storage<Bits>;
     using native_storage = detail::native_storage;
 
-    // Select the inline unsigned 256-bit entry without changing its operand types.
-    struct inactive_dividend;
-    static constexpr bool inline_unsigned_division = GINT_DETAIL_AARCH64_GCC && limbs == 4 && std::is_same<Signed, unsigned>::value;
-    using inline_dividend = typename std::conditional<inline_unsigned_division, integer, inactive_dividend &>::type;
-    using inline_dividend_128 = typename std::conditional<Bits == 128, integer, inactive_dividend &&>::type;
-    using regular_dividend = typename std::conditional<inline_unsigned_division || Bits == 128, const inactive_dividend &, integer>::type;
-    using regular_mod_dividend = typename std::conditional<Bits == 128, inactive_dividend &, integer>::type;
+    // Pass a 1024-bit input by reference to avoid copying it before a variable shift.
+    using left_int_lhs = typename std::conditional<limbs <= 8, integer, const integer &>::type;
+    using right_int_lhs = typename std::conditional<limbs <= (GINT_GCC_TUNED_PATHS ? 8 : 4), integer, const integer &>::type;
+    using right_unsigned_lhs = typename std::conditional<limbs <= 4 && !(limbs == 2 && is_signed), integer, const integer &>::type;
 
     // The x86-64 wide scalar remainder path reads the existing limbs directly.
     using scalar_mod_dividend = typename std::conditional<GINT_ARCH_X86_64 && (limbs > 2), const integer &, integer>::type;
@@ -1748,28 +1008,52 @@ private:
     }
 
     template <bool Subtract, size_t B>
-    GINT_FORCE_INLINE integer(std::integral_constant<bool, Subtract>, const detail::integer_storage<B> & lhs, limb_type rhs) noexcept
+    GINT_FORCE_INLINE
+    integer(std::integral_constant<bool, Subtract>, const detail::integer_storage<B> & lhs, limb_type rhs, limb_type extend) noexcept
         : storage_(uninitialized_tag{})
     {
-        detail::scalar_add_sub_runtime<B / 64, Subtract>(storage_.words, lhs.words, rhs);
+        detail::scalar_add_sub_runtime<B / 64, Subtract>(storage_.words, lhs.words, rhs, extend);
     }
 
     template <bool Subtract, size_t B>
-    static GINT_CONSTEXPR14 GINT_FORCE_INLINE integer scalar_add_sub(const detail::integer_storage<B> & lhs, limb_type rhs) noexcept
+    static GINT_CONSTEXPR14 GINT_FORCE_INLINE integer
+    scalar_add_sub(const detail::integer_storage<B> & lhs, limb_type rhs, limb_type extend = 0) noexcept
     {
         if (B == 64)
             return integer(Subtract ? lhs.words[0] - rhs : lhs.words[0] + rhs);
-        if (!detail::use_constexpr_limb_path())
-            return integer(std::integral_constant<bool, Subtract>{}, lhs, rhs);
+        if (!detail::use_constexpr_limb_path(lhs.words[0]))
+            return integer(std::integral_constant<bool, Subtract>{}, lhs, rhs, extend);
         integer<B, Signed> result;
-        detail::scalar_add_sub_loop<B / 64, Subtract>(result.storage_.words, lhs.words, rhs);
+        if (extend)
+            detail::scalar_add_sub_loop<B / 64, !Subtract>(result.storage_.words, lhs.words, -rhs);
+        else
+            detail::scalar_add_sub_loop<B / 64, Subtract>(result.storage_.words, lhs.words, rhs);
         return result;
     }
 
     template <bool Subtract>
-    static constexpr integer scalar_add_sub(const native_storage & lhs, limb_type rhs) noexcept
+    static constexpr integer scalar_add_sub(const native_storage & lhs, limb_type rhs, limb_type = 0) noexcept
     {
         return integer(Subtract ? lhs.value_ - rhs : lhs.value_ + rhs);
+    }
+
+    template <bool Subtract>
+    GINT_CONSTEXPR14 GINT_FORCE_INLINE integer & assign_limb(limb_type rhs) noexcept
+    {
+        auto & words = storage_.words;
+        // Delay the branch until carry or borrow escapes the low 128 bits.
+        const u128 low = (u128(words[1]) << 64) | words[0];
+        const u128 updated = Subtract ? low - rhs : low + rhs;
+        detail::store_u128(words, updated);
+        if (GINT_UNLIKELY(Subtract ? low < rhs : updated < rhs))
+        {
+            for (size_t i = 2; i < limbs; ++i)
+            {
+                if (Subtract ? words[i]-- != 0 : ++words[i] != 0)
+                    break;
+            }
+        }
+        return *this;
     }
 
     template <typename T>
@@ -1867,26 +1151,13 @@ private:
     template <typename T, size_t B>
     static GINT_CONSTEXPR14 T integral_cast(const detail::integer_storage<B> & storage) noexcept
     {
-        // Assemble up to the lower 128 bits from limbs
-        u128 value = 0;
-        const size_t t_limbs = (sizeof(T) + sizeof(limb_type) - 1) / sizeof(limb_type);
-        for (size_t i = 0; i < limbs && i < t_limbs; ++i)
-            value |= u128(storage.limb(i)) << (i * 64);
-
-        const unsigned wbits = static_cast<unsigned>(sizeof(T) * 8);
-        // Bound shift counts even in branches that older GCC versions diagnose before discarding.
-        if (std::is_same<Signed, signed>::value && Bits < 128 && wbits > Bits && (storage.limb(limbs - 1) >> 63))
-            value |= ~u128(0) << (Bits % 128);
-        if (wbits < 128)
-        {
-            const u128 modulus = u128(1) << (wbits % 128);
-            value &= modulus - 1;
-            if (!detail::is_unsigned<T>::value && ((value >> (wbits - 1)) & 1))
-                return static_cast<T>(static_cast<s128>(value) - static_cast<s128>(modulus));
-            return static_cast<T>(value);
-        }
-        // GCC/Clang interpret a signed 128-bit target as two's complement.
-        return detail::is_unsigned<T>::value ? static_cast<T>(value) : static_cast<T>(static_cast<s128>(value));
+        const limb_type low = storage.limb(0);
+        if (sizeof(T) <= sizeof(low))
+            return static_cast<T>(low);
+        // Only native 128-bit targets need more than the low limb.
+        if (B == 64)
+            return is_signed ? static_cast<T>(signed_limb_type(low)) : static_cast<T>(low);
+        return static_cast<T>((u128(storage.limb(1)) << 64) | low);
     }
 
 public:
@@ -1917,35 +1188,53 @@ public:
 
     explicit operator long double() const noexcept { return to_binary_float<long double>(); }
 
-    explicit operator double() const noexcept { return to_binary_float<double>(); }
+    GINT_FORCE_INLINE explicit operator double() const noexcept { return to_binary_float<double>(); }
 
     explicit operator float() const noexcept { return to_binary_float<float>(); }
 
     GINT_CONSTEXPR14 explicit operator bool() const noexcept { return !is_zero(); }
 
     // Arithmetic assignment operators
-    GINT_CONSTEXPR14 integer & operator+=(const integer & rhs) noexcept
+    // Keep the scalar overloads as hidden friends so that taking the
+    // address of the member operator remains unambiguous.
+    template <typename T, typename std::enable_if<(Bits >= 256) && is_limb_scalar<T>::value, int>::type = 0>
+    friend GINT_CONSTEXPR14 GINT_FORCE_INLINE integer & operator+=(integer & lhs, T rhs) noexcept
     {
+        if (detail::is_unsigned<T>::value && Bits == 1024)
+            return lhs.assign_limb<false>(rhs);
+        return lhs = lhs + rhs;
+    }
+
+    GINT_CONSTEXPR14 GINT_FORCE_INLINE integer & operator+=(const integer & rhs) noexcept
+    {
+        if (Bits >= 512 && __builtin_constant_p(&rhs == this) && &rhs == this)
+            return *this <<= 1;
         add_sub_assign<false>(storage_, rhs.storage_);
         return *this;
     }
 
-    GINT_CONSTEXPR14 integer & operator-=(const integer & rhs) noexcept
+    template <typename T, typename std::enable_if<(Bits >= 256) && is_limb_scalar<T>::value, int>::type = 0>
+    friend GINT_CONSTEXPR14 GINT_FORCE_INLINE integer & operator-=(integer & lhs, T rhs) noexcept
     {
+        if (detail::is_unsigned<T>::value && Bits == 1024)
+            return lhs.assign_limb<true>(rhs);
+        return lhs = lhs - rhs;
+    }
+
+    GINT_CONSTEXPR14 GINT_FORCE_INLINE integer & operator-=(const integer & rhs) noexcept
+    {
+        if (Bits >= 512 && __builtin_constant_p(&rhs == this) && &rhs == this)
+            return *this = integer();
         add_sub_assign<true>(storage_, rhs.storage_);
         return *this;
     }
 
-    integer & operator*=(const integer & rhs) noexcept
-    {
-        multiply_assign(storage_, rhs.storage_);
-        return *this;
-    }
+    GINT_FORCE_INLINE integer & operator*=(const integer & rhs) noexcept { return *this = *this * rhs; }
 
     template <typename T, typename std::enable_if<is_limb_scalar<T>::value, int>::type = 0>
-    integer & operator*=(T rhs) noexcept
+    GINT_FORCE_INLINE integer & operator*=(T rhs) noexcept
     {
-        multiply_limb_scalar(storage_, rhs, std::is_signed<T>{});
+        multiply_limb_scalar(storage_, rhs);
         return *this;
     }
 
@@ -1980,63 +1269,133 @@ public:
     template <typename T, detail::enable_integral<T> = 0>
     GINT_CONSTEXPR14 GINT_FORCE_INLINE integer & operator<<=(T n) noexcept
     {
-        shift_assign<false>(storage_, n);
+#if GINT_DETAIL_AARCH64_GCC && !GINT_DETAIL_CLANG_FRONTEND && __GNUC__ < 9
+        // GCC 8 can reload adjacent scalar stores as a single vector.
+        // Keep the source intact until all shifted words are ready.
+        if (Bits >= 512)
+            return *this = shift_integral_value<false>(*this, n);
+#endif
+        shift_to<false>(storage_, storage_, n);
         return *this;
     }
 
     template <typename T, detail::enable_integral<T> = 0>
     GINT_CONSTEXPR14 GINT_FORCE_INLINE integer & operator>>=(T n) noexcept
     {
-        shift_assign<true>(storage_, n);
+        shift_to<true>(storage_, storage_, n);
         return *this;
     }
 
 private:
     template <bool Right, typename T>
-    static GINT_CONSTEXPR14 GINT_FORCE_INLINE void shift_assign(native_storage & storage, T n) noexcept
+    static GINT_CONSTEXPR14 GINT_FORCE_INLINE void shift_to(native_storage & dst, const native_storage & src, T n) noexcept
     {
-        storage.value_ = shift_native<Right>(storage.value_, n);
+        dst.value_ = shift_native<Right>(src.value_, n);
+    }
+
+    template <size_t B>
+    static constexpr limb_type shift_source(const detail::integer_storage<B> & src, size_t i, limb_type fill) noexcept
+    {
+        return i < limbs ? src.words[i] : fill;
+    }
+
+    template <bool Right, size_t B, size_t... I>
+    static GINT_CONSTEXPR14 GINT_FORCE_INLINE detail::integer_storage<B>
+    shift_expanded(const detail::integer_storage<B> & src, unsigned n, limb_type fill, detail::index_sequence<I...>) noexcept
+    {
+        const size_t offset = n / 64;
+        const unsigned bits = n % 64;
+        // Unsigned subtraction maps words below the low end outside the array.
+        return {
+            detail::limb_pack{},
+            (Right ? shift_right_pair_wide(shift_source(src, I + offset, fill), shift_source(src, I + offset + 1, fill), bits)
+                   : shift_left_pair(shift_source(src, I - offset, 0), shift_source(src, I - offset - 1, 0), bits))...};
     }
 
     template <bool Right, size_t B, typename T>
-    static GINT_CONSTEXPR14 GINT_FORCE_INLINE void shift_assign(detail::integer_storage<B> & storage, T n) noexcept
+    static GINT_CONSTEXPR14 GINT_FORCE_INLINE void
+    shift_to(detail::integer_storage<B> & dst, const detail::integer_storage<B> & src, T n) noexcept
     {
-        if (detail::is_signed<T>::value && n < 0)
+        const limb_type fill = Right ? right_shift_fill(src) : 0;
+        if (GINT_UNLIKELY(shift_amount_reaches_width(n)))
+        {
+            if (detail::is_signed<T>::value && s128(n) < 0)
+                dst = src;
+            else
+                fill_storage(dst, fill);
             return;
-        const limb_type fill = Right ? right_shift_fill(storage) : 0;
-        if (shift_amount_reaches_width(n))
-            fill_storage(storage, fill);
-        else
-            shift_array<Right>(storage, static_cast<unsigned>(n), fill);
+        }
+        // GCC 4.8 otherwise keeps a range check in each iteration of a wide variable shift.
+        constexpr bool expand_variable = GINT_DETAIL_X86_64_GCC && !GINT_DETAIL_CLANG_FRONTEND && __GNUC__ < 5;
+        if (B >= 512 && (expand_variable || (__builtin_constant_p(n) && n % 64 == 0)))
+        {
+            dst = shift_expanded<Right>(src, static_cast<unsigned>(n), fill, typename detail::make_index_sequence<limbs>::type{});
+            return;
+        }
+        shift_array<Right>(dst, src, static_cast<unsigned>(n), fill);
     }
 
     template <bool Right>
-    static GINT_CONSTEXPR14 void shift_array(detail::integer_storage<64> & storage, unsigned n, limb_type) noexcept
+    static GINT_CONSTEXPR14 void
+    shift_array(detail::integer_storage<64> & storage, const detail::integer_storage<64> & src, unsigned n, limb_type) noexcept
     {
         if (!Right)
-            storage.words[0] <<= n;
+            storage.words[0] = src.words[0] << n;
         else if (is_signed)
-            storage.words[0] = limb_type(signed_limb_type(storage.words[0]) >> n);
+            storage.words[0] = limb_type(signed_limb_type(src.words[0]) >> n);
         else
-            storage.words[0] >>= n;
+            storage.words[0] = src.words[0] >> n;
     }
 
     template <bool Right, size_t B>
-    static GINT_CONSTEXPR14 GINT_FORCE_INLINE void shift_array(detail::integer_storage<B> & storage, unsigned n, limb_type fill) noexcept
+    static GINT_CONSTEXPR14 GINT_FORCE_INLINE void
+    shift_array(detail::integer_storage<B> & storage, const detail::integer_storage<B> & src, unsigned n, limb_type fill) noexcept
     {
-        if (Right)
-            shift_right_assign_wide(storage, n / 64, n % 64, fill);
-        else
-            shift_left_assign_wide(storage, n / 64, n % 64);
+        const size_t offset = n / 64;
+        const unsigned s = n % 64;
+        const size_t count = limbs - offset;
+        // Reuse the next source word on long right shifts. For other
+        // 1024-bit shifts, bound the Clang loop to avoid 16 range tests.
+        constexpr bool carry_word = GINT_DETAIL_AARCH64_CLANG && Right && limbs > 8;
+        const size_t end = GINT_DETAIL_CLANG_TUNED_POLICY && limbs > 8 && !carry_word ? count : limbs;
+        limb_type previous = carry_word ? src.words[offset] : 0;
+        for (size_t i = 0; i < end; ++i)
+        {
+            const size_t j = Right ? i : limbs - 1 - i;
+            if (i < count)
+            {
+                const size_t pos = Right ? offset + i : count - 1 - i;
+                const limb_type cur = carry_word ? previous : src.words[pos];
+                const limb_type next = i + 1 < count ? src.words[Right ? pos + 1 : pos - 1] : fill;
+                if (GINT_DETAIL_X86_64_CLANG)
+                {
+                    const u128 pair = Right ? (u128(next) << 64) | cur : (u128(cur) << 64) | next;
+                    storage.words[j] = Right ? limb_type(pair >> s) : limb_type((pair << s) >> 64);
+                }
+                else
+                    storage.words[j] = Right ? shift_right_pair_wide(cur, next, s) : shift_left_pair(cur, next, s);
+                previous = next;
+            }
+            else
+                storage.words[j] = fill;
+        }
+        for (size_t i = end; i < limbs; ++i)
+            storage.words[Right ? i : limbs - 1 - i] = fill;
     }
 
     template <bool Right>
-    static GINT_CONSTEXPR14 GINT_FORCE_INLINE void shift_array(detail::integer_storage<256> & storage, unsigned n, limb_type fill) noexcept
+    static GINT_CONSTEXPR14 GINT_FORCE_INLINE void
+    shift_array(detail::integer_storage<256> & storage, const detail::integer_storage<256> & src, unsigned n, limb_type fill) noexcept
     {
         if (Right)
-            shift_256_right(storage, n, fill);
+            shift_256_right(storage, src, n, fill);
         else
-            shift_256_left(storage, storage, n);
+            shift_256_left(storage, src, n);
+    }
+
+    static constexpr limb_type shift_right_pair_wide(limb_type lo, limb_type hi, unsigned n) noexcept
+    {
+        return (lo >> n) | ((hi << 1) << (63 - n));
     }
 
     static constexpr limb_type shift_left_pair(limb_type hi, limb_type lo, unsigned n) noexcept
@@ -2068,38 +1427,32 @@ private:
         }
     }
 
-    static constexpr limb_type shift_right_pair(limb_type lo, limb_type hi, unsigned s) noexcept
-    {
-        return s ? (lo >> s) | (hi << (64 - s)) : lo;
-    }
-
     static GINT_CONSTEXPR14 GINT_FORCE_INLINE void
-    shift_256_right(detail::integer_storage<256> & storage, unsigned n, limb_type fill) noexcept
+    shift_256_right(detail::integer_storage<256> & storage, const detail::integer_storage<256> & src, unsigned n, limb_type fill) noexcept
     {
-        const limb_type a = storage.words[0], b = storage.words[1], c = storage.words[2], d = storage.words[3];
+        const limb_type a = src.words[0], b = src.words[1], c = src.words[2], d = src.words[3];
         const unsigned s = n % 64;
-        const limb_type top = shift_right_pair(d, fill, s);
+        const limb_type top = shift_right_pair_wide(d, fill, s);
         switch (n / 64)
         {
             case 0:
-                storage = {detail::limb_pack{}, shift_right_pair(a, b, s), shift_right_pair(b, c, s), shift_right_pair(c, d, s), top};
+                storage
+                    = {detail::limb_pack{},
+                       shift_right_pair_wide(a, b, s),
+                       shift_right_pair_wide(b, c, s),
+                       shift_right_pair_wide(c, d, s),
+                       top};
                 break;
             case 1:
-                storage = {detail::limb_pack{}, shift_right_pair(b, c, s), shift_right_pair(c, d, s), top, fill};
+                storage = {detail::limb_pack{}, shift_right_pair_wide(b, c, s), shift_right_pair_wide(c, d, s), top, fill};
                 break;
             case 2:
-                storage = {detail::limb_pack{}, shift_right_pair(c, d, s), top, fill, fill};
+                storage = {detail::limb_pack{}, shift_right_pair_wide(c, d, s), top, fill, fill};
                 break;
             default:
                 storage = {detail::limb_pack{}, top, fill, fill, fill};
                 break;
         }
-    }
-
-    template <typename T>
-    static constexpr bool shift_amount_non_positive(T n) noexcept
-    {
-        return detail::is_signed<T>::value && n <= 0;
     }
 
     template <typename T>
@@ -2119,67 +1472,51 @@ private:
     }
 
     template <detail::bitwise_op Op>
-    static GINT_CONSTEXPR14 GINT_FORCE_INLINE u128 bitwise_native(u128 lhs, u128 rhs = 0) noexcept
+    static GINT_CONSTEXPR14 GINT_FORCE_INLINE u128 bitwise_native(u128 lhs, u128 rhs) noexcept
     {
 #if (!GINT_ARCH_AARCH64 || defined(__ARM_NEON)) && (!GINT_ARCH_X86_64 || defined(__SSE2__))
-        if (!detail::use_constexpr_limb_path())
+        if (!detail::use_constexpr_limb_path(static_cast<uint64_t>(lhs)))
         {
             using lanes = limb_type __attribute__((vector_size(16)));
-            return u128(bitwise<Op>(lanes(lhs), lanes(rhs)));
+            // Give GCC the two source words separately. A vector cast of a
+            // sign-extended scalar can cause a store followed by a partial reload.
+            return u128(bitwise<Op>(lanes(lhs), lanes{uint64_t(rhs), uint64_t(rhs >> 64)}));
         }
 #endif
         return bitwise<Op>(lhs, rhs);
     }
 
     template <detail::bitwise_op Op>
-    static GINT_CONSTEXPR14 GINT_FORCE_INLINE integer bitwise_value(const native_storage & lhs, const native_storage & rhs) noexcept
+    static GINT_CONSTEXPR14 GINT_FORCE_INLINE void
+    bitwise_to(native_storage & dst, const native_storage & lhs, const native_storage & rhs) noexcept
     {
-        return integer(bitwise_native<Op>(lhs.value_, rhs.value_));
+        dst.value_ = bitwise_native<Op>(lhs.value_, rhs.value_);
     }
 
     template <detail::bitwise_op Op, size_t B>
-    static GINT_CONSTEXPR14 GINT_FORCE_INLINE integer
-    bitwise_value(const detail::integer_storage<B> & lhs, const detail::integer_storage<B> & rhs) noexcept
+    static GINT_CONSTEXPR14 GINT_FORCE_INLINE void
+    bitwise_to(detail::integer_storage<B> & dst, const detail::integer_storage<B> & lhs, const detail::integer_storage<B> & rhs) noexcept
     {
-#if __cplusplus >= 201402L
-        integer<B, Signed> result;
-#else
-        integer<B, Signed> result(uninitialized_tag{});
-#endif
-        detail::bitwise_limbs<Op, limbs>(result.storage_.words, lhs.words, rhs.words);
+        for (size_t i = 0; i < limbs; ++i)
+            dst.words[i] = bitwise<Op>(lhs.words[i], rhs.words[i]);
+    }
+
+    template <detail::bitwise_op Op>
+    static GINT_CONSTEXPR14 GINT_FORCE_INLINE integer bitwise_value(const storage_type & lhs, const storage_type & rhs) noexcept
+    {
+        integer result;
+        bitwise_to<Op>(result.storage_, lhs, rhs);
         return result;
     }
 
     template <detail::bitwise_op Op>
     GINT_CONSTEXPR14 GINT_FORCE_INLINE integer & bitwise_assign(const integer & rhs) noexcept
     {
-        bitwise_assign<Op>(storage_, rhs.storage_);
+        // A separate result helps GCC vectorize long OR and XOR chains.
+        if (limbs > 4 && Op != detail::bitwise_op::bit_and)
+            return *this = bitwise_value<Op>(storage_, rhs.storage_);
+        bitwise_to<Op>(storage_, storage_, rhs.storage_);
         return *this;
-    }
-
-    template <detail::bitwise_op Op>
-    static GINT_CONSTEXPR14 void bitwise_assign(native_storage & lhs, const native_storage & rhs) noexcept
-    {
-        lhs.value_ = bitwise_native<Op>(lhs.value_, rhs.value_);
-    }
-
-    template <detail::bitwise_op Op, size_t B>
-    static GINT_CONSTEXPR14 void bitwise_assign(detail::integer_storage<B> & lhs, const detail::integer_storage<B> & rhs) noexcept
-    {
-        for (size_t i = 0; i < limbs; ++i)
-            lhs.words[i] = bitwise<Op>(lhs.words[i], rhs.words[i]);
-    }
-
-    static GINT_CONSTEXPR14 void invert(native_storage & storage) noexcept
-    {
-        storage.value_ = bitwise_native<detail::bitwise_op::bit_not>(storage.value_);
-    }
-
-    template <size_t B>
-    static GINT_CONSTEXPR14 void invert(detail::integer_storage<B> & storage) noexcept
-    {
-        for (auto & word : storage.words)
-            word = ~word;
     }
 
     template <size_t B>
@@ -2188,8 +1525,6 @@ private:
         return is_signed && (storage.limb(B / 64 - 1) >> 63) ? ~limb_type(0) : limb_type(0);
     }
 
-    static GINT_CONSTEXPR14 void fill_storage(native_storage & storage, limb_type fill) noexcept { storage.value_ = fill ? ~u128(0) : 0; }
-
     template <size_t B>
     static GINT_CONSTEXPR14 void fill_storage(detail::integer_storage<B> & storage, limb_type fill) noexcept
     {
@@ -2197,256 +1532,40 @@ private:
             word = fill;
     }
 
-    static GINT_CONSTEXPR14 GINT_FORCE_INLINE integer shifted_out_value(const integer & value) noexcept
-    {
-        integer result;
-        fill_storage(result.storage_, right_shift_fill(value.storage_));
-        return result;
-    }
-
     template <bool Right, typename T>
     static GINT_CONSTEXPR14 GINT_FORCE_INLINE u128 shift_native(u128 value, T n) noexcept
     {
-        const T nonnegative = shift_amount_non_positive(n) ? T(0) : n;
-        const bool overshift = shift_amount_reaches_width(nonnegative);
-        const unsigned count = static_cast<unsigned>(nonnegative);
-        if (Right && is_signed)
-            return u128(s128(value) >> (overshift ? 127 : count));
-        return overshift ? 0 : Right ? value >> count : value << count;
-    }
-
-    static GINT_CONSTEXPR14 GINT_FORCE_INLINE integer<256, Signed>
-    shift_left_unsigned_value(const integer<256, Signed> & lhs, unsigned n) noexcept
-    {
-        // A separate storage result avoids clearing the destination before the switch on x86 GCC.
-        if (GINT_DETAIL_X86_64_GCC)
-        {
-            detail::integer_storage<256> result;
-            shift_256_left(result, lhs.storage_, n);
-            return integer<256, Signed>(result);
-        }
-        integer<256, Signed> result;
-        shift_256_left(result.storage_, lhs.storage_, n);
-        return result;
-    }
-
-    template <size_t B>
-    static GINT_CONSTEXPR14 GINT_FORCE_INLINE integer shift_left_unsigned_value(const integer<B, Signed> & lhs, unsigned n) noexcept
-    {
-        if (limbs > (GINT_DETAIL_X86_64_GCC ? 4 : 8))
-            return shift_left_value_by_size(lhs, n);
-        integer<B, Signed> result = lhs;
-        shift_array<false>(result.storage_, n, 0);
-        return result;
-    }
-
-    template <size_t B>
-    static GINT_CONSTEXPR14 GINT_FORCE_INLINE integer shift_right_unsigned_value(const integer<B, Signed> & lhs, unsigned n) noexcept
-    {
-        if (GINT_UNLIKELY(n >= Bits))
-            return shifted_out_value(lhs);
-        return shift_right_value(lhs, static_cast<int>(n));
+        const T count = detail::is_signed<T>::value && s128(n) < 0 ? T(0) : n;
+        if (GINT_UNLIKELY(shift_amount_reaches_width(count)))
+            return Right && is_signed ? u128(s128(value) >> 127) : 0;
+        return !Right ? value << count : is_signed ? u128(s128(value) >> count) : value >> count;
     }
 
     template <bool Right, typename T>
-    static GINT_CONSTEXPR14 GINT_FORCE_INLINE integer shift_integral_value(const integer &, const native_storage & storage, T n) noexcept
+    static GINT_CONSTEXPR14 GINT_FORCE_INLINE integer shift_integral_value(const integer & lhs, T n) noexcept
     {
-        return integer(shift_native<Right>(storage.value_, n));
-    }
-
-    template <bool Right, size_t B, typename T>
-    static GINT_CONSTEXPR14 integer shift_integral_value(const integer & lhs, const detail::integer_storage<B> &, T n) noexcept
-    {
-        if (shift_amount_non_positive(n))
-            return lhs;
-        if (shift_amount_reaches_width(n))
-            return Right ? shifted_out_value(lhs) : integer();
-        return Right ? shift_right_value(lhs, static_cast<int>(n)) : shift_left_unsigned_value(lhs, static_cast<unsigned>(n));
-    }
-
-    template <size_t B>
-    static GINT_CONSTEXPR14 GINT_WIDE_SHIFT_INLINE void
-    shift_left_assign_wide(detail::integer_storage<B> & storage, size_t limb_shift, unsigned bit_shift) noexcept
-    {
-        if (bit_shift)
+        // Let Clang construct 1024-bit results in place. A separate
+        // storage object avoids an extra copy on GCC variable shifts.
+        if (GINT_DETAIL_CLANG_TUNED_POLICY && limbs > 8)
         {
-            const unsigned shift_bits = static_cast<unsigned>(bit_shift);
-            const unsigned inv_shift = 64U - shift_bits;
-            for (size_t i = limbs; i-- > 0;)
-            {
-                if (i < limb_shift)
-                {
-                    storage.words[i] = 0;
-                    continue;
-                }
-
-                const size_t src = i - limb_shift;
-                limb_type part = storage.words[src] << shift_bits;
-                if (src)
-                    part |= storage.words[src - 1] >> inv_shift;
-                storage.words[i] = part;
-            }
-        }
-        else if (limb_shift)
-        {
-            for (size_t i = limbs; i-- > limb_shift;)
-                storage.words[i] = storage.words[i - limb_shift];
-            for (size_t i = 0; i < limb_shift; ++i)
-                storage.words[i] = 0;
-        }
-    }
-
-    template <size_t B>
-    static GINT_CONSTEXPR14 GINT_WIDE_SHIFT_INLINE void
-    shift_right_assign_wide(detail::integer_storage<B> & storage, size_t limb_shift, unsigned bit_shift, limb_type fill) noexcept
-    {
-        if (bit_shift)
-        {
-            const unsigned inv_shift = 64U - bit_shift;
-            const size_t count = limbs - limb_shift;
-            for (size_t i = 0; i < count; ++i)
-            {
-                const size_t src = i + limb_shift;
-                limb_type part = storage.words[src] >> bit_shift;
-                if (src + 1 < limbs)
-                    part |= storage.words[src + 1] << inv_shift;
-                else
-                    part |= fill << inv_shift;
-                storage.words[i] = part;
-            }
-            for (size_t i = count; i < limbs; ++i)
-                storage.words[i] = fill;
-        }
-        else if (limb_shift)
-        {
-            const size_t count = limbs - limb_shift;
-            for (size_t i = 0; i < count; ++i)
-                storage.words[i] = storage.words[i + limb_shift];
-            for (size_t i = count; i < limbs; ++i)
-                storage.words[i] = fill;
-        }
-    }
-
-    template <size_t B>
-    static GINT_CONSTEXPR14 GINT_FORCE_INLINE integer shift_left_value_by_size(const integer<B, Signed> & value, size_t shift) noexcept
-    {
-        if (shift >= Bits)
-            return integer();
-#if __cplusplus >= 201402L
-        integer<B, Signed> result;
-#else
-        integer<B, Signed> result(uninitialized_tag{});
-#endif
-        const size_t limb_shift = shift / 64;
-        const unsigned bit_shift = static_cast<unsigned>(shift % 64);
-        if (bit_shift)
-        {
-            const unsigned inv_shift = 64U - bit_shift;
-            for (size_t i = 0; i < limb_shift; ++i)
-                result.storage_.words[i] = 0;
-
-            const size_t count = limbs - limb_shift;
-            limb_type carry = 0;
-            for (size_t i = 0; i < count; ++i)
-            {
-                const limb_type cur = value.storage_.words[i];
-                result.storage_.words[i + limb_shift] = (cur << bit_shift) | carry;
-                carry = cur >> inv_shift;
-            }
-        }
-        else
-        {
-            for (size_t i = 0; i < limb_shift; ++i)
-                result.storage_.words[i] = 0;
-            for (size_t i = limb_shift; i < limbs; ++i)
-                result.storage_.words[i] = value.storage_.words[i - limb_shift];
-        }
-        return result;
-    }
-
-#if !GINT_GCC_TUNED_PATHS || GINT_DETAIL_AARCH64_GCC
-    template <size_t B>
-    static GINT_CONSTEXPR14 GINT_FORCE_INLINE integer shift_left_value(const integer<B, Signed> & value, int n) noexcept
-    {
-        if (n <= 0)
+            integer value;
+            shift_to<Right>(value.storage_, lhs.storage_, n);
             return value;
-
-        return shift_left_value_by_size(value, static_cast<size_t>(n));
-    }
-
-#endif
-
-    template <size_t B>
-    static GINT_CONSTEXPR14 GINT_FORCE_INLINE void
-    shift_right_value_into(integer<B, Signed> & result, const integer<B, Signed> & value, size_t shift, limb_type fill) noexcept
-    {
-        if (shift >= Bits)
-        {
-            fill_storage(result.storage_, fill);
-            return;
         }
-
-        const size_t limb_shift = shift / 64;
-        const unsigned bit_shift = static_cast<unsigned>(shift % 64);
-        const size_t count = limbs - limb_shift;
-        if (bit_shift)
-        {
-            const unsigned inv_shift = 64U - bit_shift;
-            result.storage_.words[0] = value.storage_.words[limb_shift] >> bit_shift;
-            for (size_t i = 1; i < count; ++i)
-            {
-                const limb_type cur = value.storage_.words[limb_shift + i];
-                result.storage_.words[i - 1] |= cur << inv_shift;
-                result.storage_.words[i] = cur >> bit_shift;
-            }
-            result.storage_.words[count - 1] |= fill << inv_shift;
-        }
-        else
-        {
-            for (size_t i = 0; i < count; ++i)
-                result.storage_.words[i] = value.storage_.words[i + limb_shift];
-        }
-        for (size_t i = count; i < limbs; ++i)
-            result.storage_.words[i] = fill;
-    }
-
-    template <size_t B>
-    static GINT_CONSTEXPR14 GINT_FORCE_INLINE integer shift_right_value(const integer<B, Signed> & value, int n) noexcept
-    {
-        if (limbs <= 4)
-        {
-            integer result = value;
-            result >>= n;
-            return result;
-        }
-        if (n <= 0)
-            return value;
-
-        const limb_type fill = right_shift_fill(value.storage_);
-        const size_t shift = static_cast<size_t>(n);
-#if GINT_HAS_IS_CONSTANT_EVALUATED && __cplusplus >= 201402L
-        if (!__builtin_is_constant_evaluated())
-        {
-            integer result(uninitialized_tag{});
-            shift_right_value_into(result, value, shift, fill);
-            return result;
-        }
-        integer result;
-#elif __cplusplus >= 201402L
-        integer result;
-#else
-        integer result(uninitialized_tag{});
-#endif
-        shift_right_value_into(result, value, shift, fill);
-        return result;
+        // For constant counts on AArch64 GCC, starting from the input
+        // helps it fold batched whole-word shifts into limb selections.
+        storage_type result = GINT_DETAIL_AARCH64_GCC && __builtin_constant_p(n) ? lhs.storage_ : storage_type();
+        shift_to<Right>(result, lhs.storage_, n);
+        return integer(result);
     }
 
 public:
     // Increment and decrement
     GINT_CONSTEXPR14 integer & operator++() noexcept
     {
-        step<false>(storage_);
-        return *this;
+        if (GINT_ARCH_AARCH64 && Bits == 1024)
+            return *this += limb_type(1);
+        return *this = *this + limb_type(1);
     }
 
     GINT_CONSTEXPR14 integer operator++(int) noexcept
@@ -2458,8 +1577,9 @@ public:
 
     GINT_CONSTEXPR14 integer & operator--() noexcept
     {
-        step<true>(storage_);
-        return *this;
+        if (GINT_ARCH_AARCH64 && Bits == 1024)
+            return *this -= limb_type(1);
+        return *this = *this - limb_type(1);
     }
 
     GINT_CONSTEXPR14 integer operator--(int) noexcept
@@ -2470,7 +1590,7 @@ public:
     }
 
     // Friend operators
-    GINT_CONSTEXPR14 friend integer operator+(const integer & lhs, const integer & rhs) noexcept
+    GINT_CONSTEXPR14 friend GINT_FORCE_INLINE integer operator+(const integer & lhs, const integer & rhs) noexcept
     {
         return add_sub_copy<false>(lhs.storage_, rhs.storage_);
     }
@@ -2485,6 +1605,10 @@ public:
     template <typename T, detail::enable_scalar<T> = 0>
     friend GINT_CONSTEXPR14 integer operator+(const integer & lhs, T rhs) noexcept
     {
+        if (detail::is_unsigned<T>::value && sizeof(T) <= sizeof(limb_type))
+            return lhs + limb_type(rhs);
+        if (is_limb_scalar<T>::value && Bits >= 256 && GINT_DETAIL_GCC_TUNED_POLICY)
+            return scalar_add_sub<false>(lhs.storage_, limb_type(rhs), -limb_type(signed_limb_type(rhs) < 0));
         return lhs + integer(rhs);
     }
 
@@ -2494,7 +1618,7 @@ public:
         return rhs + lhs;
     }
 
-    GINT_CONSTEXPR14 friend integer operator-(const integer & lhs, const integer & rhs) noexcept
+    GINT_CONSTEXPR14 friend GINT_FORCE_INLINE integer operator-(const integer & lhs, const integer & rhs) noexcept
     {
         return add_sub_copy<true>(lhs.storage_, rhs.storage_);
     }
@@ -2507,6 +1631,10 @@ public:
     template <typename T, detail::enable_scalar<T> = 0>
     friend GINT_CONSTEXPR14 integer operator-(const integer & lhs, T rhs) noexcept
     {
+        if (detail::is_unsigned<T>::value && sizeof(T) <= sizeof(limb_type))
+            return lhs - limb_type(rhs);
+        if (is_limb_scalar<T>::value && Bits >= 256 && GINT_DETAIL_GCC_TUNED_POLICY)
+            return scalar_add_sub<true>(lhs.storage_, limb_type(rhs), -limb_type(signed_limb_type(rhs) < 0));
         return lhs - integer(rhs);
     }
 
@@ -2567,96 +1695,50 @@ public:
         return rhs ^ lhs;
     }
 
-#if GINT_GCC_TUNED_PATHS
-    GINT_CONSTEXPR14 friend integer operator<<(integer lhs, int n) noexcept
+
+    GINT_CONSTEXPR14 friend GINT_FORCE_INLINE integer operator<<(left_int_lhs lhs, int n) noexcept
     {
-        lhs <<= n;
-        return lhs;
+        return shift_integral_value<false>(lhs, n);
     }
 
-    GINT_CONSTEXPR14 friend integer operator>>(integer lhs, int n) noexcept
+    GINT_CONSTEXPR14 friend GINT_FORCE_INLINE integer operator>>(right_int_lhs lhs, int n) noexcept
     {
-        lhs >>= n;
-        return lhs;
-    }
-#else
-    template <size_t L = limbs, typename std::enable_if<(L <= 8), int>::type = 0>
-    GINT_CONSTEXPR14 friend integer operator<<(integer lhs, int n) noexcept
-    {
-        lhs <<= n;
-        return lhs;
+        return shift_integral_value<true>(lhs, n);
     }
 
-    template <size_t L = limbs, typename std::enable_if<(L > 8), int>::type = 0>
-    GINT_CONSTEXPR14 friend integer operator<<(const integer & lhs, int n) noexcept
+    GINT_CONSTEXPR14 friend GINT_FORCE_INLINE integer operator<<(const integer & lhs, unsigned n) noexcept
     {
-        return shift_left_value(lhs, n);
+        return shift_integral_value<false>(lhs, n);
     }
 
-    template <size_t L = limbs, typename std::enable_if<(L <= 4), int>::type = 0>
-    GINT_CONSTEXPR14 friend integer operator>>(integer lhs, int n) noexcept
+    GINT_CONSTEXPR14 friend GINT_FORCE_INLINE integer operator>>(right_unsigned_lhs lhs, unsigned n) noexcept
     {
-        lhs >>= n;
-        return lhs;
-    }
-
-    template <size_t L = limbs, typename std::enable_if<(L > 4), int>::type = 0>
-    GINT_CONSTEXPR14 friend integer operator>>(const integer & lhs, int n) noexcept
-    {
-        return shift_right_value(lhs, n);
-    }
-#endif
-
-    GINT_CONSTEXPR14 friend integer operator<<(const integer & lhs, unsigned n) noexcept
-    {
-        return shift_integral_value<false>(lhs, lhs.storage_, n);
-    }
-
-    template <size_t L = limbs, typename std::enable_if<(L == 2 && std::is_same<Signed, signed>::value), int>::type = 0>
-    GINT_CONSTEXPR14 friend integer operator>>(const integer & lhs, unsigned n) noexcept
-    {
-        return shift_integral_value<true>(lhs, lhs.storage_, n);
-    }
-
-    template <size_t L = limbs, typename std::enable_if<(L <= 4 && !(L == 2 && std::is_same<Signed, signed>::value)), int>::type = 0>
-    GINT_CONSTEXPR14 friend integer operator>>(integer lhs, unsigned n) noexcept
-    {
-        if (limbs == 2)
-            return shift_integral_value<true>(lhs, lhs.storage_, n);
-        const bool in_range = n < Bits;
-        const unsigned clamped_shift = in_range ? n : (GINT_ARCH_X86_64 ? Bits : 0);
-        lhs >>= static_cast<int>(clamped_shift);
-        return GINT_ARCH_X86_64 || in_range ? lhs : shifted_out_value(lhs);
-    }
-
-    template <size_t L = limbs, typename std::enable_if<(L > 4), int>::type = 0>
-    GINT_CONSTEXPR14 friend integer operator>>(const integer & lhs, unsigned n) noexcept
-    {
-        return shift_right_unsigned_value(lhs, n);
+        return shift_integral_value<true>(lhs, n);
     }
 
     template <size_t L = limbs, typename std::enable_if<(L == 4 && !std::is_same<size_t, unsigned>::value), int>::type = 0>
-    GINT_CONSTEXPR14 friend integer operator>>(const integer & lhs, size_t n) noexcept
+    GINT_CONSTEXPR14 friend GINT_FORCE_INLINE integer operator>>(const integer & lhs, size_t n) noexcept
     {
-        if (GINT_UNLIKELY(n >= Bits))
-            return shifted_out_value(lhs);
-        return lhs >> static_cast<unsigned>(n);
+        return shift_integral_value<true>(lhs, n);
     }
 
-    template <typename T, typename std::enable_if<detail::is_integral<T>::value && !std::is_same<T, int>::value, int>::type = 0>
-    GINT_CONSTEXPR14 friend integer operator<<(const integer & lhs, T n) noexcept
+    template <typename T, detail::enable_integral<T> = 0>
+    GINT_CONSTEXPR14 friend GINT_FORCE_INLINE integer operator<<(const integer & lhs, T n) noexcept
     {
-        return shift_integral_value<false>(lhs, lhs.storage_, n);
+        return shift_integral_value<false>(lhs, n);
     }
 
-    template <typename T, typename std::enable_if<detail::is_integral<T>::value && !std::is_same<T, int>::value, int>::type = 0>
-    GINT_CONSTEXPR14 friend integer operator>>(const integer & lhs, T n) noexcept
+    template <typename T, detail::enable_integral<T> = 0>
+    GINT_CONSTEXPR14 friend GINT_FORCE_INLINE integer operator>>(const integer & lhs, T n) noexcept
     {
-        return shift_integral_value<true>(lhs, lhs.storage_, n);
+        return shift_integral_value<true>(lhs, n);
     }
 
     // Multiplication is left non-constexpr due to helper internals
-    friend integer operator*(const integer & lhs, const integer & rhs) noexcept { return multiply_value(lhs.storage_, rhs.storage_); }
+    friend GINT_FORCE_INLINE integer operator*(const integer & lhs, const integer & rhs) noexcept
+    {
+        return multiply_value(lhs.storage_, rhs.storage_);
+    }
 
     friend integer operator*(integer lhs, limb_type rhs) noexcept
     {
@@ -2669,7 +1751,10 @@ public:
     template <typename T, detail::enable_integral<T> = 0>
     friend GINT_FORCE_INLINE integer operator*(integer lhs, T rhs) noexcept
     {
-        return lhs.multiply_scalar(lhs.storage_, rhs);
+        if (!is_limb_scalar<T>::value)
+            return lhs * integer(rhs);
+        lhs *= rhs;
+        return lhs;
     }
 
     template <typename T, detail::enable_scalar<T> = 0>
@@ -2685,142 +1770,50 @@ public:
         return lhs;
     }
 
-    friend GINT_HIDDEN_VISIBILITY GINT_FORCE_INLINE integer operator/(inline_dividend lhs, const integer & rhs)
+    friend GINT_HIDDEN_VISIBILITY GINT_FORCE_INLINE integer operator/(integer lhs, const integer & rhs)
     {
-        return Division::div_unsigned_256(lhs, rhs);
+        return Division::template div_or_mod<false>(lhs, rhs);
     }
 
-    friend GINT_HIDDEN_VISIBILITY GINT_FORCE_INLINE integer operator/(inline_dividend_128 lhs, const integer & rhs)
+    friend GINT_HIDDEN_VISIBILITY GINT_FORCE_INLINE integer operator/(integer lhs, limb_type rhs)
     {
-        return Division::template dispatch_scalar<false, is_signed, is_signed>(lhs.storage_.value_, rhs.storage_.value_);
+        return Division::template scalar_rhs<false>(lhs, rhs);
     }
 
-    friend GINT_HIDDEN_VISIBILITY integer operator/(regular_dividend lhs, const integer & rhs)
+    friend GINT_HIDDEN_VISIBILITY GINT_FORCE_INLINE integer operator/(integer lhs, signed_limb_type rhs)
     {
-        if (Bits == 64)
-            return Division::divmod(lhs, rhs).quotient;
-#if !GINT_DETAIL_X86_64_CLANG
-        limb_type positive_limb_divisor;
-        if (Division::positive_single_limb_value(rhs, positive_limb_divisor))
-        {
-            GINT_DIVZERO_CHECK(positive_limb_divisor == 0);
-            return Division::div_by_positive_limb(lhs, positive_limb_divisor);
-        }
-#endif
-
-        int positive_pow_bit;
-        if (Division::positive_power_of_two_fastpath_divisor(rhs, positive_pow_bit))
-            return Division::div_by_positive_power_of_two(lhs, positive_pow_bit);
-
-        bool lhs_neg = false;
-        bool rhs_neg = false;
-        bool lhs_is_min = false;
-        bool rhs_is_min = false;
-        integer divisor = rhs;
-        if (std::is_same<Signed, signed>::value)
-        {
-            lhs_neg = lhs.storage_.limb(limbs - 1) >> 63;
-            rhs_neg = divisor.storage_.limb(limbs - 1) >> 63;
-            const limb_type min_magnitude = static_cast<limb_type>(1ULL << 63);
-            // Check the full min pattern only after the high limb matches it.
-            if (lhs_neg)
-            {
-                if (GINT_UNLIKELY(lhs.storage_.limb(limbs - 1) == min_magnitude && is_min_value(lhs)))
-                    lhs_is_min = true;
-                else
-                    negate_in_place(lhs);
-            }
-            // Apply the same high-limb gate to the divisor.
-            if (rhs_neg)
-            {
-                if (GINT_UNLIKELY(divisor.storage_.limb(limbs - 1) == min_magnitude && is_min_value(divisor)))
-                    rhs_is_min = true;
-                else
-                    negate_in_place(divisor);
-            }
-            if (GINT_UNLIKELY(lhs_is_min || rhs_is_min))
-                return Division::div_unsigned_path(lhs, divisor, lhs_neg != rhs_neg);
-        }
-        integer result;
-        size_t divisor_limbs = limbs;
-        while (divisor_limbs > 0 && divisor.storage_.limb(divisor_limbs - 1) == 0)
-            --divisor_limbs;
-        GINT_DIVZERO_CHECK(divisor_limbs == 0);
-        bool small_divisor = divisor_limbs == 1;
-        if (small_divisor)
-        {
-            // single-limb divisor: use fast division/remainder routine
-            Division::div_mod_small(lhs, divisor.storage_.limb(0), result);
-        }
-        else
-        {
-            int pow_bit;
-            if (Division::is_power_of_two(divisor, pow_bit))
-            {
-                // power-of-two divisor turns into a simple shift
-                result = lhs >> pow_bit;
-            }
-            else if (divisor_limbs == 2)
-            {
-                // Specialized fast path: two-limb divisor
-                result = Division::div_large_2(lhs, divisor);
-            }
-            else if (divisor_limbs == 3)
-            {
-                // Specialized fast path: three-limb divisor
-                result = Division::div_large_3(lhs, divisor);
-            }
-            else if (limbs == 4 && divisor_limbs == 4)
-            {
-                // Specialized fast path: full-width 256-bit divisor produces a single quotient limb.
-                result = Division::div_large_4(lhs, divisor);
-            }
-            else
-            {
-                // Dispatch general multi-limb division, including equal-length quotient estimation.
-                result = Division::div_large(lhs, divisor, divisor_limbs);
-            }
-        }
-        if (std::is_same<Signed, signed>::value && lhs_neg != rhs_neg)
-            negate_in_place(result);
-        return result;
+        return Division::template scalar_rhs<false>(lhs, rhs);
     }
 
-    friend GINT_HIDDEN_VISIBILITY integer operator/(integer lhs, limb_type rhs) { return Division::divide(lhs, rhs); }
-
-    friend GINT_HIDDEN_VISIBILITY integer operator/(integer lhs, signed_limb_type rhs) { return Division::divide(lhs, rhs); }
-
-    friend GINT_HIDDEN_VISIBILITY GINT_FORCE_INLINE integer operator%(inline_dividend_128 lhs, const integer & rhs)
+    friend GINT_HIDDEN_VISIBILITY GINT_FORCE_INLINE integer operator%(integer lhs, const integer & rhs)
     {
-        return Division::template dispatch_scalar<true, is_signed, is_signed>(lhs.storage_.value_, rhs.storage_.value_);
+        return Division::template div_or_mod<true>(lhs, rhs);
     }
 
-    friend GINT_HIDDEN_VISIBILITY integer operator/(limb_type lhs, integer rhs)
+    friend GINT_HIDDEN_VISIBILITY GINT_FORCE_INLINE integer operator/(limb_type lhs, integer rhs) { return scalar_lhs<false>(lhs, rhs); }
+
+    friend GINT_HIDDEN_VISIBILITY GINT_FORCE_INLINE integer operator%(scalar_mod_dividend lhs, limb_type rhs)
     {
-        return Division::template reverse_scalar<false>(lhs, rhs);
+        return Division::template scalar_rhs<true>(lhs, rhs);
     }
 
-    friend GINT_HIDDEN_VISIBILITY integer operator%(regular_mod_dividend lhs, const integer & rhs) { return Division::modulo(lhs, rhs); }
-
-    friend GINT_HIDDEN_VISIBILITY integer operator%(scalar_mod_dividend lhs, limb_type rhs) { return Division::remainder(lhs, rhs); }
-
-    friend GINT_HIDDEN_VISIBILITY integer operator%(scalar_mod_dividend lhs, signed_limb_type rhs) { return Division::remainder(lhs, rhs); }
-
-    friend GINT_HIDDEN_VISIBILITY integer operator%(limb_type lhs, integer rhs)
+    friend GINT_HIDDEN_VISIBILITY GINT_FORCE_INLINE integer operator%(scalar_mod_dividend lhs, signed_limb_type rhs)
     {
-        return Division::template reverse_scalar<true>(lhs, rhs);
+        return Division::template scalar_rhs<true>(lhs, rhs);
+    }
+
+    friend GINT_HIDDEN_VISIBILITY GINT_FORCE_INLINE integer operator%(limb_type lhs, integer rhs) { return scalar_lhs<true>(lhs, rhs); }
+
+    template <typename T, detail::enable_integral<T> = 0>
+    friend GINT_HIDDEN_VISIBILITY GINT_FORCE_INLINE integer operator/(integer lhs, T rhs)
+    {
+        return Division::template scalar_rhs<false>(lhs, rhs);
     }
 
     template <typename T, detail::enable_integral<T> = 0>
-    friend GINT_HIDDEN_VISIBILITY integer operator/(integer lhs, T rhs)
+    friend GINT_HIDDEN_VISIBILITY GINT_FORCE_INLINE integer operator/(T lhs, integer rhs)
     {
-        return Division::divide(lhs, rhs);
-    }
-
-    template <typename T, detail::enable_integral<T> = 0>
-    friend GINT_HIDDEN_VISIBILITY integer operator/(T lhs, integer rhs)
-    {
-        return Division::template reverse_scalar<false>(lhs, rhs);
+        return scalar_lhs<false>(lhs, rhs);
     }
 
     template <typename T, detail::enable_float<T> = 0>
@@ -2843,15 +1836,15 @@ public:
     } // LCOV_EXCL_LINE
 
     template <typename T, detail::enable_integral<T> = 0>
-    friend GINT_HIDDEN_VISIBILITY integer operator%(scalar_mod_dividend lhs, T rhs)
+    friend GINT_HIDDEN_VISIBILITY GINT_FORCE_INLINE integer operator%(scalar_mod_dividend lhs, T rhs)
     {
-        return Division::remainder(lhs, rhs);
+        return Division::template scalar_rhs<true>(lhs, rhs);
     }
 
     template <typename T, detail::enable_integral<T> = 0>
-    friend GINT_HIDDEN_VISIBILITY integer operator%(T lhs, integer rhs)
+    friend GINT_HIDDEN_VISIBILITY GINT_FORCE_INLINE integer operator%(T lhs, integer rhs)
     {
-        return Division::template reverse_scalar<true>(lhs, rhs);
+        return scalar_lhs<true>(lhs, rhs);
     }
 
     template <typename T, detail::enable_float<T> = 0>
@@ -2882,7 +1875,7 @@ public:
     template <typename T, detail::enable_integral<T> = 0>
     friend constexpr bool operator==(const integer & lhs, T rhs) noexcept
     {
-        return equal_scalar(lhs, lhs.storage_, rhs);
+        return equal_scalar(lhs.storage_, rhs);
     }
 
     template <typename T, detail::enable_scalar<T> = 0>
@@ -2903,58 +1896,33 @@ public:
         return !(lhs == rhs);
     }
 
-    // Compare a non-negative wide integer against a non-negative floating point
-    // value by aligning exponents and comparing significands:
-    // 1) Decompose rhs_abs = m * 2^e via frexp, with 0.5 <= m < 1.
-    // 2) Let hb be the highest set bit of lhs_abs; compare hb with e-1. If they
-    //    differ, the one with larger exponent wins.
-    // 3) Use the leading p bits of lhs_abs as its significand (p = digits),
-    //    or left-align its low limbs if it has fewer than p bits.
-    // 4) Compare the significands. On a tie, a fractional tail makes rhs_abs
-    //    larger, or any discarded low bit makes lhs_abs larger.
-    template <typename T>
-    static int compare_with_float_abs(const integer & lhs_abs, T rhs_abs) noexcept
+    // Once the exponents match, compare the leading digits, then the integer tail.
+    template <typename Float, typename Word>
+    static int compare_significand(const integer & magnitude, int shift, Word significand) noexcept
     {
-        // Both are non-negative.
+        // The magnitude of the signed minimum still has its sign bit set.
+        // Read the bits without sign-extending a 64-bit value into a wider significand.
+        const Word leading = shift > 0 ? Word(binary_float_significand<Float>(magnitude, shift))
+                                       : Word(binary_float_significand<Float>(magnitude, 0)) << -shift;
+        if (leading != significand)
+            return leading < significand ? -1 : 1;
+        return has_any_bit_below(magnitude, shift) ? 1 : 0;
+    }
+
+    template <typename Float>
+    static int compare_with_float_abs(const integer & lhs_abs, Float rhs_abs) noexcept
+    {
         if (lhs_abs.is_zero())
-            return rhs_abs == T(0) ? 0 : -1;
-        int e = 0;
-        T m = std::frexp(rhs_abs, &e); // rhs_abs = m * 2^e, 0.5<=m<1
-        if (m == T(0))
-            return 1; // lhs_abs > 0 > rhs_abs
-        int hb = lhs_abs.highest_bit();
-        int k = e - 1; // index of highest set bit of rhs_abs
-        if (hb != k)
-            return hb < k ? -1 : 1;
-        const int p = std::numeric_limits<T>::digits;
-        int shift = hb - (p - 1);
-        unsigned __int128 sigA;
-        if (shift > 0)
-            sigA = binary_float_significand<T>(lhs_abs, shift);
-        else
-        {
-            if (limbs >= 2)
-                sigA = (static_cast<unsigned __int128>(lhs_abs.storage_.limb(1)) << 64) | lhs_abs.storage_.limb(0);
-            else
-                sigA = lhs_abs.storage_.limb(0);
-            if (shift < 0)
-                sigA <<= -shift;
-        }
-        if (p < 128)
-            sigA &= ((static_cast<unsigned __int128>(1) << p) - 1);
-        T scaled_rhs = std::ldexp(m, p);
-        unsigned __int128 sigB = static_cast<unsigned __int128>(scaled_rhs);
-        if (sigA < sigB)
-            return -1;
-        if (sigA > sigB)
+            return rhs_abs == Float(0) ? 0 : -1;
+        if (rhs_abs == Float(0))
             return 1;
-        if (shift <= 0)
-        {
-            // If rhs has any fractional beyond p bits, then rhs > lhs.
-            T frac = scaled_rhs - std::floor(scaled_rhs);
-            return (frac > T(0)) ? -1 : 0;
-        }
-        return has_any_bit_below(lhs_abs, shift) ? 1 : 0;
+        int exponent = 0;
+        const Float fraction = std::frexp(rhs_abs, &exponent);
+        const int high = lhs_abs.highest_bit();
+        if (high != exponent - 1)
+            return high < exponent - 1 ? -1 : 1;
+        const int digits = std::numeric_limits<Float>::digits;
+        return compare_significand<Float>(lhs_abs, exponent - digits, u128(std::ldexp(fraction, digits)));
     }
 
     template <typename T, detail::enable_float<T> = 0>
@@ -3068,8 +2036,7 @@ public:
 
     GINT_CONSTEXPR14 friend integer operator~(integer v) noexcept
     {
-        invert(v.storage_);
-        return v;
+        return bitwise_value<detail::bitwise_op::bit_not>(v.storage_, v.storage_);
     }
 
     GINT_CONSTEXPR14 friend integer operator-(const integer & v) noexcept { return negate(v.storage_); }
@@ -3080,77 +2047,63 @@ public:
     friend divmod_result<integer<OtherBits, OtherSigned>>
     divmod(const integer<OtherBits, OtherSigned> &, const integer<OtherBits, OtherSigned> &);
 
-    friend std::string to_string<>(const integer & v);
-    friend std::string detail::to_base_string<>(const integer & v, unsigned base, bool uppercase);
+    friend char * detail::write_base<>(char * end, const integer & v, unsigned base, bool uppercase) noexcept;
     template <size_t OtherBits, typename OtherSigned>
     friend integer<OtherBits, OtherSigned> from_string(const std::string & text, unsigned base);
     template <size_t OtherBits, typename OtherSigned>
     friend integer<OtherBits, OtherSigned> detail::parse_string_range(const char * begin, const char * end, unsigned base);
     template <unsigned BitsPerDigit, size_t OtherBits, typename OtherSigned>
-    friend integer<OtherBits, OtherSigned> detail::parse_power_of_two_range(const char * begin, const char * end);
+    friend integer<OtherBits, OtherSigned> detail::parse_power_of_two_range(const char * begin, const char * end, bool negative);
 
 private:
     template <typename T>
-    static GINT_FORCE_INLINE integer multiply_scalar(native_storage & storage, T rhs) noexcept
-    {
-        return integer(storage.value_ * static_cast<u128>(rhs));
-    }
-
-    template <size_t B, typename T>
-    GINT_FORCE_INLINE integer multiply_scalar(detail::integer_storage<B> & storage, T rhs) noexcept
-    {
-        if (!is_limb_scalar<T>::value)
-            return *this * integer(rhs);
-        multiply_limb_scalar(storage, rhs, std::is_signed<T>{});
-        return *this;
-    }
-
-    template <typename T, typename IsSigned>
-    static GINT_FORCE_INLINE void multiply_limb_scalar(native_storage & storage, T rhs, IsSigned) noexcept
+    static GINT_FORCE_INLINE void multiply_limb_scalar(native_storage & storage, T rhs) noexcept
     {
         storage.value_ *= static_cast<u128>(rhs);
     }
 
     template <size_t B, typename T>
-    static GINT_FORCE_INLINE void multiply_limb_scalar(detail::integer_storage<B> & storage, T rhs, std::false_type) noexcept
-    {
-#if GINT_DETAIL_AARCH64_CLANG_CARRY_BUILTINS
-        if (limbs == 4 && sizeof(T) == sizeof(limb_type))
-        {
-            detail::mul_limbs4_by_u64_in_place(storage.words, rhs);
-            return;
-        }
-#endif
-        detail::mul_limb<limbs>(storage.words, rhs);
-    }
-
-    template <size_t B>
-    static GINT_FORCE_INLINE void multiply_limb_scalar(detail::integer_storage<B> & storage, int64_t rhs, std::true_type) noexcept
+    static GINT_FORCE_INLINE void multiply_limb_scalar(detail::integer_storage<B> & storage, T rhs) noexcept
     {
         if (limbs == 1)
-            storage.words[0] *= static_cast<limb_type>(rhs);
-        else
         {
-            if (limbs > 4 && GINT_UNLIKELY(detail::limbs_zero_above<limbs>(storage.words, 1)))
+            storage.words[0] *= limb_type(rhs);
+            return;
+        }
+        const bool negative = std::is_signed<T>::value && int64_t(rhs) < 0;
+        const limb_type mask = negative ? ~limb_type(0) : 0;
+        const limb_type magnitude = negative ? -limb_type(rhs) : limb_type(rhs);
+        // For a negative factor, (-x)*m == (~x)*m + m modulo 2^Bits.
+        const limb_type carry = mask & magnitude;
+        if (std::is_signed<T>::value && limbs > 4)
+        {
+            const u128 product = u128(storage.words[0] ^ mask) * magnitude + carry;
+            const limb_type next = limb_type(product >> 64);
+            // Check both ends of the extension first. This leaves an even
+            // number of words for the reduction, starting at word two.
+            if (storage.words[1] == 0 && storage.words[limbs - 1] == 0 && detail::fits_u128<limbs - 1>(storage.words))
             {
-                // An unsigned limb times a signed 64-bit scalar fits in 128 bits.
-                const auto product = static_cast<unsigned __int128>(storage.words[0]) * static_cast<unsigned __int128>(rhs);
-                detail::store_u128(storage.words, product);
-                if (rhs < 0)
-                {
-                    const limb_type fill = limb_type(0) - static_cast<limb_type>(product >> 127);
+                // The product fits in a signed double word. For -m the
+                // complement above contributed one extra 2^64 * m.
+                const limb_type high = next - carry;
+                storage.words[0] = limb_type(product);
+                storage.words[1] = high;
+                if (high >> 63)
                     for (size_t i = 2; i < limbs; ++i)
-                        storage.words[i] = fill;
-                }
+                        storage.words[i] = ~limb_type(0);
                 return;
             }
-            const limb_type bits = static_cast<limb_type>(rhs);
-            // Taking the magnitude in the unsigned domain also handles INT64_MIN.
-            const limb_type magnitude = rhs < 0 ? limb_type(0) - bits : bits;
-            multiply_limb_scalar(storage, magnitude, std::false_type{});
-            if (rhs < 0)
-                negate_in_place(storage);
+            if (limbs > 8)
+            {
+                storage.words[0] = limb_type(product);
+                return detail::mul_limbs_by_limb_result<limbs - 1>(storage.words + 1, storage.words + 1, magnitude, mask, next);
+            }
         }
+        // On AArch64 Clang, keep the sign mask out of the carry chain
+        // for long in-place products with a nonnegative multiplier.
+        if (GINT_DETAIL_AARCH64_CLANG && limbs > 4 && !negative)
+            return detail::mul_limbs_by_limb_result<limbs>(storage.words, storage.words, limb_type(rhs));
+        detail::mul_limbs_by_limb_result<limbs>(storage.words, storage.words, magnitude, mask, carry);
     }
 
     static GINT_FORCE_INLINE void mul_add_limb(native_storage & storage, limb_type multiplier, limb_type addend, size_t &) noexcept
@@ -3174,7 +2127,7 @@ private:
             storage.words[used++] = static_cast<limb_type>(carry);
     }
 
-    static inline integer parse_decimal_range(const char * begin, const char * end, bool negative);
+    static integer parse_decimal_range(const char * begin, const char * end, bool negative);
     static integer parse_multiply_add_range(const char * begin, const char * end, unsigned base, bool negative);
 
     template <typename T>
@@ -3186,6 +2139,8 @@ private:
     template <size_t B, typename T>
     static GINT_CONSTEXPR14 integer and_scalar(const integer & lhs, const detail::integer_storage<B> &, T rhs) noexcept
     {
+        if (detail::is_unsigned<T>::value && sizeof(T) <= sizeof(limb_type))
+            return integer(lhs.storage_.words[0] & limb_type(rhs));
         return lhs & integer(rhs);
     }
 
@@ -3207,12 +2162,10 @@ private:
     }
 
     template <bool Subtract, size_t B>
-    static GINT_CONSTEXPR14 void add_sub_assign(detail::integer_storage<B> & lhs, const detail::integer_storage<B> & rhs) noexcept
+    static GINT_CONSTEXPR14 GINT_FORCE_INLINE void
+    add_sub_assign(detail::integer_storage<B> & lhs, const detail::integer_storage<B> & rhs) noexcept
     {
-        if (Subtract)
-            detail::sub_limbs<limbs>(lhs.words, rhs.words);
-        else
-            detail::add_limbs<limbs>(lhs.words, rhs.words);
+        detail::add_sub_limbs<limbs, Subtract>(lhs.words, lhs.words, rhs.words);
     }
 
     template <bool Subtract>
@@ -3226,10 +2179,7 @@ private:
     add_sub_copy(const detail::integer_storage<B> & lhs, const detail::integer_storage<B> & rhs) noexcept
     {
         integer<B, Signed> result;
-        if (!Subtract)
-            detail::add_limbs_copy<limbs>(result.storage_.words, lhs.words, rhs.words);
-        else
-            detail::sub_limbs_copy<limbs>(result.storage_.words, lhs.words, rhs.words);
+        detail::add_sub_limbs<limbs, Subtract>(result.storage_.words, lhs.words, rhs.words);
         return result;
     }
 
@@ -3239,15 +2189,7 @@ private:
         return integer(Subtract ? lhs.value_ - rhs.value_ : lhs.value_ + rhs.value_);
     }
 
-    static void multiply_assign(native_storage & lhs, const native_storage & rhs) noexcept { lhs.value_ *= rhs.value_; }
-
-    template <size_t B>
-    void multiply_assign(detail::integer_storage<B> &, const detail::integer_storage<B> & rhs) noexcept
-    {
-        *this = multiply_value(storage_, rhs);
-    }
-
-    static integer multiply_value(const native_storage & lhs, const native_storage & rhs) noexcept
+    static GINT_FORCE_INLINE integer multiply_value(const native_storage & lhs, const native_storage & rhs) noexcept
     {
         return integer(lhs.value_ * rhs.value_);
     }
@@ -3256,31 +2198,8 @@ private:
     static GINT_FORCE_INLINE integer multiply_value(const detail::integer_storage<B> & lhs, const detail::integer_storage<B> & rhs) noexcept
     {
         integer<B, Signed> result(uninitialized_tag{});
-#if GINT_DETAIL_X86_64_GCC
-        if (limbs > 4 && GINT_UNLIKELY(lhs.words[limbs - 1] == 0 || rhs.words[limbs - 1] == 0)
-            && detail::mul_try_single_limb_operand<limbs>(result.storage_.words, lhs.words, rhs.words))
-            return result;
-#endif
-        // Dispatch to the limb-wise multiplication routine which selects the
-        // appropriate algorithm based on operand size.
         detail::mul_limbs_result<limbs>(result.storage_.words, lhs.words, rhs.words);
         return result;
-    }
-
-    template <bool Decrement, size_t B>
-    static GINT_CONSTEXPR14 void step(detail::integer_storage<B> & storage) noexcept
-    {
-        for (size_t i = 0; i < limbs; ++i)
-        {
-            if (Decrement ? storage.words[i]-- != 0 : ++storage.words[i] != 0)
-                break;
-        }
-    }
-
-    template <bool Decrement>
-    static GINT_CONSTEXPR14 void step(native_storage & storage) noexcept
-    {
-        storage.value_ = Decrement ? storage.value_ - 1 : storage.value_ + 1;
     }
 
     template <size_t B>
@@ -3302,31 +2221,67 @@ private:
     static constexpr GINT_FORCE_INLINE bool
     equal_storage(const detail::integer_storage<B> & lhs, const detail::integer_storage<B> & rhs) noexcept
     {
-        return lhs.words[limbs - 1] == rhs.words[limbs - 1] && detail::limb_difference<limbs - 1>::eval(lhs, rhs) == 0;
+        // Test the ends first for large values, reducing the interior without branches.
+        using Interior = detail::limb_difference<B / 64 - 1, (B >= 512 ? 1 : 0)>;
+        return (B < 512 || lhs.words[0] == rhs.words[0]) && lhs.words[B / 64 - 1] == rhs.words[B / 64 - 1] && Interior::eval(lhs, rhs) == 0;
     }
 
+#if GINT_ARCH_X86_64 && defined(__SSE2__)
+    static GINT_FORCE_INLINE bool equal_groups(const limb_type * lhs, const limb_type * rhs) noexcept
+    {
+        // On x86 the words in integer_storage<256> start on a 16-byte boundary.
+        __m128i a[2], b[2];
+        __builtin_memcpy(a, __builtin_assume_aligned(lhs, 16), sizeof(a));
+        __builtin_memcpy(b, __builtin_assume_aligned(rhs, 16), sizeof(b));
+        const __m128i matches = _mm_and_si128(_mm_cmpeq_epi32(a[0], b[0]), _mm_cmpeq_epi32(a[1], b[1]));
+        return _mm_movemask_epi8(matches) == 0xffff;
+    }
+
+    // In mixed 256-bit comparisons neither end is a predictable early exit.
+    // Keep the scalar path for constant evaluation and known extension words.
+    static constexpr GINT_FORCE_INLINE bool
+    equal_storage(const detail::integer_storage<256> & lhs, const detail::integer_storage<256> & rhs) noexcept
+    {
+        return __builtin_constant_p(lhs.words[3]) || __builtin_constant_p(rhs.words[3]) ? equal_storage<256>(lhs, rhs)
+                                                                                        : equal_groups(lhs.words, rhs.words);
+    }
+#endif
+
     template <typename T>
-    static constexpr bool equal_scalar(const integer &, const native_storage & lhs, T rhs) noexcept
+    static constexpr bool equal_scalar(const native_storage & lhs, T rhs) noexcept
     {
         return lhs.value_ == static_cast<u128>(rhs) && (!is_signed || !std::is_same<T, u128>::value || static_cast<s128>(lhs.value_) >= 0);
     }
 
     template <size_t B, typename T>
-    static constexpr bool equal_scalar(const integer & lhs, const detail::integer_storage<B> & storage, T rhs) noexcept
+    static constexpr bool equal_scalar(const detail::integer_storage<B> & storage, T rhs) noexcept
     {
-        return is_int64_with_int128<T>()
-            ? static_cast<signed_limb_type>(storage.words[0]) == static_cast<s128>(rhs)
-            : !outside_uint64_operand_range(rhs) && !needs_unsigned_signed_promotion(rhs) && lhs == integer(rhs);
+        return B == 64 && is_signed ? (!detail::is_unsigned<T>::value || s128(rhs) >= 0) && signed_limb_type(storage.words[0]) == s128(rhs)
+            : B == 64 && sizeof(T) > sizeof(limb_type) ? u128(storage.words[0]) == u128(rhs)
+                                                       : equal_storage<B>(storage, integer(rhs).storage_);
     }
 
     static GINT_CONSTEXPR14 bool less_storage(const native_storage & lhs, const native_storage & rhs) noexcept
     {
-#if GINT_DETAIL_AARCH64_GCC
+#if GINT_DETAIL_AARCH64_GCC && __GNUC__ < 9
+        using High = typename std::conditional<is_signed, signed_limb_type, limb_type>::type;
+        const High x = High(lhs.value_ >> 64), y = High(rhs.value_ >> 64);
+        return x == y ? limb_type(lhs.value_) < limb_type(rhs.value_) : GINT_UNLIKELY(x < y);
+#elif GINT_DETAIL_AARCH64_GCC
         // Bias signed values into unsigned order, then read the borrow.
         // GCC lowers a plain 128-bit comparison to branches.
         constexpr u128 bias = is_signed ? u128(1) << 127 : 0;
         u128 difference = 0;
         return __builtin_sub_overflow(lhs.value_ ^ bias, rhs.value_ ^ bias, &difference);
+#elif GINT_DETAIL_AARCH64_CLANG
+        using High = typename std::conditional<is_signed, signed_limb_type, limb_type>::type;
+        const High x = High(lhs.value_ >> 64), y = High(rhs.value_ >> 64);
+        const bool low = limb_type(lhs.value_) < limb_type(rhs.value_);
+#    if defined(__APPLE__)
+        return x < y || (unsigned(x == y) & unsigned(low));
+#    else
+        return (x < y) != (x == y && low);
+#    endif
 #else
         return static_cast<native128>(lhs.value_) < static_cast<native128>(rhs.value_);
 #endif
@@ -3335,19 +2290,13 @@ private:
     template <size_t B>
     static GINT_CONSTEXPR14 bool less_storage(const detail::integer_storage<B> & lhs, const detail::integer_storage<B> & rhs) noexcept
     {
-        if (std::is_same<Signed, signed>::value)
-        {
-            bool lhs_neg = lhs.words[limbs - 1] >> 63;
-            bool rhs_neg = rhs.words[limbs - 1] >> 63;
-            if (lhs_neg != rhs_neg)
-                return lhs_neg;
-        }
-        for (size_t i = limbs; i-- > 0;)
-        {
-            if (lhs.words[i] != rhs.words[i])
-                return lhs.words[i] < rhs.words[i];
-        }
-        return false;
+        using High = typename std::conditional<is_signed, signed_limb_type, limb_type>::type;
+        if (limbs == 1 || GINT_LIKELY(lhs.words[limbs - 1] != rhs.words[limbs - 1]))
+            return static_cast<High>(lhs.words[limbs - 1]) < static_cast<High>(rhs.words[limbs - 1]);
+        for (size_t i = limbs - 1; i > 1; --i)
+            if (lhs.words[i - 1] != rhs.words[i - 1])
+                return lhs.words[i - 1] < rhs.words[i - 1];
+        return lhs.words[0] < rhs.words[0];
     }
 
     template <bool Reverse, typename T>
@@ -3368,16 +2317,24 @@ private:
     template <bool Reverse, size_t B, typename T>
     static GINT_CONSTEXPR14 bool less_scalar(const integer & value, const detail::integer_storage<B> & storage, T scalar) noexcept
     {
-        if (is_int64_with_int128<T>())
+        if (B == 64 && (is_signed || sizeof(T) > sizeof(limb_type)))
         {
-            const s128 extended = static_cast<signed_limb_type>(storage.limb(0));
-            return Reverse ? s128(scalar) < extended : extended < s128(scalar);
+            if (detail::is_unsigned<T>::value && s128(scalar) < 0)
+                return !Reverse;
+            const s128 x = is_signed ? s128(signed_limb_type(storage.words[0])) : s128(storage.words[0]);
+            return Reverse ? s128(scalar) < x : x < s128(scalar);
         }
-        if (outside_uint64_operand_range(scalar))
-            return Reverse ? detail::is_signed<T>::value && s128(scalar) < 0 : scalar > 0;
-        if (needs_unsigned_signed_promotion(scalar))
-            return Reverse ? promoted_signed_type(scalar) < promoted_signed_type(value)
-                           : promoted_signed_type(value) < promoted_signed_type(scalar);
+        if (!Reverse && __builtin_constant_p(scalar) && scalar == 0)
+            return is_signed && (storage.words[limbs - 1] >> 63);
+        if (B > 64 && sizeof(T) <= sizeof(limb_type))
+        {
+            const bool neg = detail::is_signed<T>::value && s128(scalar) < 0;
+            const bool less = Reverse ? limb_type(scalar) < storage.words[0] : storage.words[0] < limb_type(scalar);
+            const limb_type fill = -limb_type(neg);
+            if (GINT_UNLIKELY(high_is(storage, fill)))
+                return less;
+            return Reverse != (is_signed ? bool(storage.words[limbs - 1] >> 63) : neg);
+        }
         return Reverse ? integer(scalar) < value : value < integer(scalar);
     }
 
@@ -3390,7 +2347,7 @@ private:
     };
 
     template <typename Float>
-    using use_ieee_binary = std::integral_constant<bool, Bits == 128 && detail::ieee_binary<Float>::enabled>;
+    using use_ieee_binary = std::integral_constant<bool, detail::ieee_binary<Float>::enabled>;
 
     template <typename Float>
     static GINT_FORCE_INLINE float_order compare_with_float(const integer & lhs, Float rhs) noexcept
@@ -3406,19 +2363,34 @@ private:
         if (fields.biased_exponent() == format::special_exponent)
             return fields.fraction() ? float_order::unordered : fields.negative() ? float_order::greater : float_order::less;
 
-        const u128 raw = lhs.storage_.value_;
-        const bool lhs_negative = is_signed && static_cast<s128>(raw) < 0;
-        const bool rhs_negative = fields.negative() && !fields.is_zero();
+        const bool lhs_negative = is_signed && (lhs.storage_.limb(limbs - 1) >> 63);
+        const bool rhs_negative = fields.bits > (typename format::word_type(1) << (sizeof(Float) * 8 - 1));
         if (lhs_negative != rhs_negative)
             return lhs_negative ? float_order::less : float_order::greater;
 
         const int shift = fields.significand_shift();
-        const u128 magnitude = lhs_negative ? -raw : raw;
         int order = -1;
-        if (shift < 128 - format::fraction_bits)
+        if (Bits > 128)
         {
+            const integer magnitude = lhs_negative ? -lhs : lhs;
+            const int high = magnitude.highest_bit();
+            const int exponent = fields.biased_exponent() - format::exponent_bias;
+            if (high < 0)
+                order = fields.is_zero() ? 0 : -1;
+            else if (high != exponent)
+                order = high < exponent ? -1 : 1;
+            else
+                order = compare_significand<Float>(magnitude, shift, fields.significand());
+        }
+        else if (shift < int(Bits) - format::fraction_bits)
+        {
+            const u128 raw = static_cast<u128>(lhs);
+            const u128 magnitude = lhs_negative ? -raw : raw;
             const u128 truncated = fields.truncated_magnitude(shift);
-            order = magnitude != truncated ? (magnitude > truncated ? 1 : -1) : -int(fields.has_fractional_bits(shift));
+            if (magnitude == truncated)
+                order = -int(shift < 0 && !fields.is_zero() && (-shift > __builtin_ctzll(fields.significand())));
+            else
+                order = magnitude < truncated ? -1 : 1;
         }
         return static_cast<float_order>(lhs_negative ? -order : order);
     }
@@ -3462,8 +2434,26 @@ private:
             *this = fields.fraction() ? integer() : fields.negative() ? numeric_min() : numeric_max();
             return;
         }
-        const u128 magnitude = fields.truncated_magnitude(fields.significand_shift());
-        storage_.value_ = fields.negative() ? -magnitude : magnitude;
+        const int shift = fields.significand_shift();
+        if (Bits == 128)
+        {
+            const u128 magnitude = fields.truncated_magnitude(shift);
+            *this = fields.negative() ? -magnitude : magnitude;
+        }
+        else if (fields.biased_exponent() < format::exponent_bias + 63)
+            *this = static_cast<int64_t>(value);
+        else
+        {
+            storage_ = storage_type{};
+            const size_t index = static_cast<unsigned>(shift) / 64;
+            const u128 pair = u128(fields.significand()) << (shift % 64);
+            if (index < limbs)
+                storage_.set_limb(index, limb_type(pair));
+            if (index + 1 < limbs)
+                storage_.set_limb(index + 1, limb_type(pair >> 64));
+            if (fields.negative())
+                *this = -*this;
+        }
     }
 
     template <typename T>
@@ -3497,18 +2487,23 @@ private:
 
     GINT_CONSTEXPR14 bool is_zero() const noexcept
     {
-        for (size_t i = 0; i < limbs; ++i)
-            if (storage_.limb(i) != 0)
-                return false;
-        return true;
+        if (Bits == 128)
+            return *this == integer();
+        if (GINT_LIKELY(storage_.limb(0) != 0))
+            return false;
+        limb_type rest = 0;
+        for (size_t i = 1; i < limbs; ++i)
+            rest |= storage_.limb(i);
+        return !rest;
     }
 
     int highest_bit() const noexcept
     {
         for (int i = static_cast<int>(limbs) - 1; i >= 0; --i)
         {
-            if (storage_.limb(i))
-                return i * 64 + 63 - __builtin_clzll(storage_.limb(i));
+            const limb_type word = storage_.limb(i);
+            if (word)
+                return i * 64 + 63 - __builtin_clzll(word);
         }
         return -1;
     }
@@ -3518,23 +2513,17 @@ private:
         return bit >= 0 && bit < static_cast<int>(Bits) && ((value.storage_.limb(static_cast<size_t>(bit) / 64) >> (bit % 64)) & 1);
     }
 
-    static bool has_any_bit_below(const integer & value, int bit) noexcept
+    static GINT_FORCE_INLINE bool has_any_bit_below(const integer & value, int bit) noexcept
     {
         if (bit <= 0)
             return false;
-        size_t full_limbs = static_cast<size_t>(bit) / 64;
-        const unsigned rem = static_cast<unsigned>(bit % 64);
-        if (full_limbs > limbs)
-            full_limbs = limbs;
-        for (size_t i = 0; i < full_limbs; ++i)
-            if (value.storage_.limb(i))
-                return true;
-        if (full_limbs < limbs && rem != 0)
-        {
-            const limb_type mask = (limb_type(1) << rem) - 1;
-            return (value.storage_.limb(full_limbs) & mask) != 0;
-        }
-        return false;
+        const size_t full = static_cast<unsigned>(bit) / 64;
+        const unsigned rem = static_cast<unsigned>(bit) % 64;
+        const limb_type mask = (limb_type(1) << rem) - 1;
+        limb_type any = full < limbs ? value.storage_.limb(full) & mask : 0;
+        for (size_t i = 0; i < limbs; ++i)
+            any |= i < full ? value.storage_.limb(i) : 0;
+        return any != 0;
     }
 
     static limb_type low_limb_after_logical_right_shift(const integer & value, int shift) noexcept
@@ -3581,7 +2570,7 @@ private:
     }
 
     template <typename Float>
-    Float to_binary_float() const noexcept
+    GINT_FORCE_INLINE Float to_binary_float() const noexcept
     {
 #if GINT_ARCH_AARCH64 || (GINT_ARCH_X86_64 && defined(__SSE2__))
         return to_binary_float<Float>(use_ieee_binary<Float>{});
@@ -3592,25 +2581,86 @@ private:
 
 #if GINT_ARCH_AARCH64 || (GINT_ARCH_X86_64 && defined(__SSE2__))
     template <typename Float>
-    Float to_binary_float(std::true_type) const noexcept
+    static GINT_FORCE_INLINE Float round_unsigned(limb_type raw) noexcept
     {
-        const u128 raw = storage_.value_;
-        // Complementing a negative value gives its magnitude minus one, the
-        // bound needed to fit the packed value in the signed hardware input.
-        const u128 bound = is_signed ? raw ^ u128(static_cast<s128>(raw) >> 127) : raw;
-        const auto low = static_cast<limb_type>(raw);
-        const auto high = static_cast<limb_type>(bound >> 64);
-        if (bound <= u128(std::numeric_limits<int64_t>::max()))
-            return detail::round_i64_to_binary<Float>(static_cast<int64_t>(low));
+#    if GINT_ARCH_AARCH64
+        Float result;
+        if (detail::ieee_binary<Float>::binary32)
+            __asm__ __volatile__("ucvtf %s0, %x1" : "=w"(result) : "r"(raw) : "memory");
+        else
+            __asm__ __volatile__("ucvtf %d0, %x1" : "=w"(result) : "r"(raw) : "memory");
+        return result;
+#    else
+        if (int64_t(raw) >= 0)
+            return detail::round_i64_to_binary<Float>(int64_t(raw));
+        const auto packed = static_cast<int64_t>((raw >> 1) | (raw & 1));
+        const Float rounded = detail::round_i64_to_binary<Float>(packed);
+        return rounded + rounded;
+#    endif
+    }
 
-        const int scale = high ? 65 - __builtin_clzll(high) : 1;
-        // Jam inexact results to the odd neighbor. For a negative input,
-        // arithmetic shift starts at the lower neighbor, so setting the low
-        // bit selects the same odd integer as truncating the magnitude first.
-        const u128 shifted = is_signed ? u128(static_cast<s128>(raw) >> scale) : raw >> scale;
-        const bool sticky = is_signed ? (low << (64 - scale)) != 0 : (raw & ((u128(1) << scale) - 1)) != 0;
-        const auto packed = static_cast<int64_t>(static_cast<limb_type>(shifted) | sticky);
+    // Keep enough precision for a single hardware conversion. For either
+    // sign, jamming discarded bits into the low bit preserves the direction
+    // of rounding. A clamped scale still overflows for out-of-range values.
+    template <typename Float>
+    static GINT_FORCE_INLINE Float round_scaled(limb_type head, limb_type sticky, int scale) noexcept
+    {
+        const int64_t packed = int64_t(head | (sticky != 0));
+        if (scale >= std::numeric_limits<Float>::max_exponent)
+            scale = std::numeric_limits<Float>::max_exponent - 1;
         return detail::scale_binary(detail::round_i64_to_binary<Float>(packed), detail::ieee_binary<Float>::power_of_two(scale));
+    }
+
+    template <typename Float>
+    GINT_FORCE_INLINE Float to_binary_float(std::true_type) const noexcept
+    {
+        const limb_type low = storage_.limb(0);
+        const limb_type fill = is_signed ? limb_type(signed_limb_type(low) >> 63) : 0;
+        if (Bits == 64 || (Bits == 128 && high_is(storage_, fill)))
+            return is_signed ? detail::round_i64_to_binary<Float>(int64_t(low)) : round_unsigned<Float>(low);
+
+        const limb_type top = storage_.limb(limbs - 1);
+        const limb_type flip = is_signed ? limb_type(signed_limb_type(top) >> 63) : 0;
+        if (GINT_LIKELY((top ^ flip) >> (std::numeric_limits<Float>::digits + 2)))
+        {
+            limb_type sticky = top & 1;
+            for (size_t i = 0; i + 1 < limbs; ++i)
+                sticky |= storage_.limb(i);
+            return round_scaled<Float>((top >> 1) | (flip << 63), sticky, Bits - 63);
+        }
+
+        // Skip redundant sign extension. At most two words contribute
+        // to the signed head. Lower words contribute only a sticky bit.
+        size_t i = limbs - 1;
+        while (i > 1 && storage_.limb(i) == flip)
+            --i;
+        const limb_type hi = storage_.limb(i);
+        const limb_type next = storage_.limb(i - 1);
+        // Both the retained high word and the skipped words must be
+        // the sign extension of low. They can differ at +/- 2^128.
+        if (i == 1 && hi == fill && flip == fill)
+            return is_signed ? detail::round_i64_to_binary<Float>(int64_t(low)) : round_unsigned<Float>(low);
+        const limb_type high = hi ^ flip;
+        int scale = int(64 * i) + 1;
+        limb_type head, sticky;
+        if (high >> (std::numeric_limits<Float>::digits + 2))
+        {
+            head = (hi >> 1) | (flip << 63);
+            sticky = next | (hi & 1);
+        }
+        else
+        {
+            // Retain a sign bit and fold all discarded bits into the low
+            // bit before the single rounding step. The dense path above has
+            // already excluded high words that would require a 64-bit shift.
+            const unsigned left = __builtin_clzll((high << 1) | 1);
+            head = (hi << left) | (next >> (64 - left));
+            sticky = next << left;
+            scale -= int(left) + 1;
+        }
+        for (size_t j = 0; j + 1 < i; ++j)
+            sticky |= storage_.limb(j);
+        return round_scaled<Float>(head, sticky, scale);
     }
 #endif
 
@@ -3634,12 +2684,7 @@ private:
                 return neg ? -res : res;
             }
 
-            Float res = 0;
-            for (size_t i = limbs; i-- > 0;)
-            {
-                res = std::ldexp(res, 64);
-                res += static_cast<Float>(mag.storage_.limb(i));
-            }
+            const Float res = static_cast<Float>(static_cast<u128>(mag));
             return neg ? -res : res;
         }
 
@@ -3692,20 +2737,6 @@ private:
         return n;
     }
 
-    template <typename T>
-    static constexpr bool fits_signed_limb(T value) noexcept
-    {
-        return sizeof(T) <= sizeof(limb_type)
-            && (!detail::is_unsigned<T>::value || value <= static_cast<T>(std::numeric_limits<signed_limb_type>::max()));
-    }
-
-    template <typename T>
-    static constexpr bool uses_unsigned_limb_divisor() noexcept
-    {
-        return GINT_ARCH_X86_64 && limbs > 2 && std::is_same<Signed, unsigned>::value && detail::is_unsigned<T>::value
-            && sizeof(T) <= sizeof(limb_type);
-    }
-
     template <bool Remainder, typename T>
     static GINT_FORCE_INLINE bool infinite_divmod_operand(T value)
     {
@@ -3714,26 +2745,41 @@ private:
         return std::isinf(value);
     }
 
-    template <typename T>
-    static constexpr bool outside_uint64_operand_range(T value) noexcept
+    template <bool Remainder, typename T>
+    static GINT_FORCE_INLINE integer scalar_lhs(T lhs, const integer & rhs)
     {
-        return Bits == 64 && std::is_same<Signed, unsigned>::value && sizeof(T) > sizeof(limb_type)
-            && value != static_cast<T>(static_cast<limb_type>(value));
+        const bool negative = detail::is_signed<T>::value && s128(lhs) < 0;
+        if (Bits > 64 && (sizeof(T) > 8 || (!is_signed && negative)))
+            return Division::template reverse_scalar<Remainder>(lhs, rhs);
+        const limb_type low = rhs.storage_.limb(0);
+        const bool rhs_neg = is_signed && (rhs.storage_.limb(limbs - 1) >> 63);
+        const limb_type fill = -limb_type(rhs_neg);
+        if ((limbs > 1 && rhs.storage_.limb(1) != fill) || !high_is(rhs.storage_, fill, 2) || (rhs_neg && !low))
+            return Remainder ? integer(lhs) : integer();
+        if (GINT_UNLIKELY(!low))
+        {
+            if (Remainder)
+                GINT_MODZERO_CHECK(true);
+            else
+                GINT_DIVZERO_CHECK(true);
+            return Remainder ? integer(lhs) : integer();
+        }
+        using Word = typename std::conditional<(sizeof(T) > 8), u128, limb_type>::type;
+        const bool lhs_neg = (is_signed || sizeof(T) > 8) && negative;
+        const Word n = lhs_neg ? -Word(lhs) : Word(lhs);
+        const limb_type d = rhs_neg ? -low : low;
+        const limb_type out = limb_type(Remainder ? n % d : n / d);
+        return integer((Remainder ? lhs_neg : lhs_neg != rhs_neg) ? -s128(out) : s128(out));
     }
 
-    template <typename T>
-    static constexpr bool is_int64_with_int128() noexcept
+    static GINT_CONSTEXPR14 GINT_FORCE_INLINE bool high_is(const storage_type & storage, limb_type fill, size_t first = 1) noexcept
     {
-        return Bits == 64 && std::is_same<Signed, signed>::value && std::is_same<T, __int128>::value;
-    }
-
-    static constexpr size_t promoted_signed_bits = Bits < 256 ? 256 : Bits;
-    using promoted_signed_type = integer<promoted_signed_bits, signed>;
-
-    template <typename T>
-    static constexpr bool needs_unsigned_signed_promotion(T value) noexcept
-    {
-        return is_signed && detail::is_unsigned<T>::value && Bits < 256 && (u128(value) >> (Bits < 256 ? Bits - 1 : 0)) != 0;
+        if (limbs > first && storage.limb(limbs - 1) != fill)
+            return false;
+        limb_type diff = 0;
+        for (size_t i = first; i < limbs - 1; ++i)
+            diff |= storage.limb(i) ^ fill;
+        return !diff;
     }
 
     static GINT_FORCE_INLINE void negate_in_place(integer & v) noexcept { negate_in_place(v.storage_); }
@@ -3746,25 +2792,11 @@ private:
         limb_type carry = 1;
         for (size_t i = 0; i < limbs; ++i)
         {
-            const limb_type inv = ~storage.words[i];
-            const limb_type sum = inv + carry;
-            storage.words[i] = sum;
-            carry = carry && (sum == 0);
+            const limb_type x = storage.words[i];
+            const limb_type y = ~x + carry;
+            carry = y < carry;
+            storage.words[i] = y;
         }
-    }
-
-    static bool is_min_value(const integer & v) noexcept
-    {
-        if (!std::is_same<Signed, signed>::value)
-            return false;
-        if (v.storage_.limb(limbs - 1) != static_cast<limb_type>(1ULL << 63))
-            return false;
-        for (size_t i = 0; i + 1 < limbs; ++i)
-        {
-            if (v.storage_.limb(i) != 0)
-                return false;
-        }
-        return true;
     }
 
     storage_type storage_;
@@ -3780,8 +2812,42 @@ namespace gint
 inline namespace GINT_DETAIL_CONFIG_NAMESPACE
 {
 
+/// Quotient and remainder produced by a single public division operation.
+template <typename Integer>
+struct divmod_result
+{
+    Integer quotient;
+    Integer remainder;
+};
+
 namespace detail
 {
+enum class division_output
+{
+    quotient,
+    remainder,
+    both
+};
+
+// Powers of two have already been handled by shifts. For B = 2^64 and
+// inv = floor(B^2/d), the two halves of inv sum to less than B, so the
+// middle product cannot wrap. The estimate is exact or one too small.
+template <typename Q, typename R>
+GINT_FORCE_INLINE Q divide_reciprocal(unsigned __int128 numerator, uint64_t d, unsigned __int128 inv, R & rem) noexcept
+{
+    using u128 = unsigned __int128;
+    Q q = static_cast<Q>(mulhi_u128_no_middle_wrap(numerator, inv, sizeof(R) == 8 && d <= UINT32_MAX));
+    rem = static_cast<R>(numerator - u128(q) * d);
+    // Before correction the remainder is below 2*d. For a known
+    // divisor up to 2^63 we need only the low half of the product.
+    if (sizeof(Q) == 16 && d <= (uint64_t(1) << 63))
+        rem = uint64_t(rem);
+    const R r = rem - d;
+    q += r < rem;
+    rem = r < rem ? r : rem;
+    return q;
+}
+
 template <size_t Bits, typename Signed>
 struct division_ops
 {
@@ -3790,191 +2856,216 @@ struct division_ops
     using limb_type = typename Int::limb_type;
     using signed_limb_type = typename Int::signed_limb_type;
     using Unsigned = integer<Bits, unsigned>;
-    using Promoted = typename Int::promoted_signed_type;
-    using scalar_mod_dividend = typename Int::scalar_mod_dividend;
     using UnsignedOps = division_ops<Bits, unsigned>;
     static constexpr size_t limbs = Int::limbs;
 
-    static Int divide(Int lhs, limb_type rhs)
+    template <bool Remainder, typename T>
+    static GINT_FORCE_INLINE Int scalar_rhs(const Int & lhs, T rhs)
     {
-        GINT_DIVZERO_CHECK(rhs == 0);
-        if (Int::template uses_unsigned_limb_divisor<limb_type>())
-            return rhs == 0 ? Int() : div_by_positive_limb(lhs, rhs);
-        if (Int::needs_unsigned_signed_promotion(rhs))
-            return Int(Promoted(lhs) / Promoted(rhs));
-        if (Int::fits_signed_limb(rhs))
-            return lhs / static_cast<signed_limb_type>(rhs);
-        return lhs / Int(rhs);
-    }
-
-    static Int divide(Int lhs, signed_limb_type rhs)
-    {
-        GINT_DIVZERO_CHECK(rhs == 0);
         if (GINT_UNLIKELY(rhs == 0))
-            return Int();
-        // For unsigned integers, mimic native casts: reinterpret negative divisors as their two's complement magnitude.
-        if (std::is_same<Signed, unsigned>::value && rhs < 0)
-            return lhs / Int(rhs);
-        Int q;
-        div_mod_small(lhs, rhs, q);
-        return q;
-    }
-
-    template <typename T>
-    static Int divide(Int lhs, T rhs)
-    {
-        if (Int::template uses_unsigned_limb_divisor<T>())
-            return lhs / static_cast<limb_type>(rhs);
-        if (Int::template is_int64_with_int128<T>())
-            return divmod_int64_int128<false>(static_cast<signed_limb_type>(lhs.storage_.limb(0)), rhs);
-        if (Int::outside_uint64_operand_range(rhs))
-            return Int(static_cast<T>(lhs.storage_.limb(0)) / rhs);
-        GINT_DIVZERO_CHECK(rhs == 0);
-        if (Int::needs_unsigned_signed_promotion(rhs))
-            return Int(Promoted(lhs) / Promoted(rhs));
-        if (Int::fits_signed_limb(rhs))
-            return lhs / static_cast<signed_limb_type>(rhs);
-        return lhs / Int(rhs);
-    }
-
-    static Int remainder(scalar_mod_dividend lhs, limb_type rhs)
-    {
-        GINT_MODZERO_CHECK(rhs == 0);
-        if (Int::template uses_unsigned_limb_divisor<limb_type>())
-            return rhs == 0 ? lhs : rem_by_positive_limb(lhs, rhs);
-        if (Int::needs_unsigned_signed_promotion(rhs))
-            return Int(Promoted(lhs) % Promoted(rhs));
-        if (Int::fits_signed_limb(rhs))
-            return lhs % static_cast<signed_limb_type>(rhs);
-        return lhs % Int(rhs);
-    }
-
-    static Int remainder(scalar_mod_dividend lhs, signed_limb_type rhs)
-    {
-        GINT_MODZERO_CHECK(rhs == 0);
-        if (GINT_UNLIKELY(rhs == 0))
-            return lhs;
-        // For unsigned integers, mimic native casts: reinterpret negative divisors as their two's complement magnitude.
-        if (std::is_same<Signed, unsigned>::value && rhs < 0)
-            return lhs % Int(rhs);
-#if GINT_ARCH_X86_64
-        if (limbs > 2)
         {
-            const limb_type divisor = static_cast<limb_type>(rhs);
-            return rem_by_positive_limb(lhs, rhs < 0 ? limb_type(0) - divisor : divisor);
+            if (Remainder)
+                GINT_MODZERO_CHECK(true);
+            else
+                GINT_DIVZERO_CHECK(true);
+            return Remainder ? lhs : Int();
         }
-#endif
-        Int q;
-        signed_limb_type r = div_mod_small(lhs, rhs, q);
-        return Int(r);
-    }
-
-    template <typename T>
-    static Int remainder(scalar_mod_dividend lhs, T rhs)
-    {
-        if (Int::template uses_unsigned_limb_divisor<T>())
-            return lhs % static_cast<limb_type>(rhs);
-        if (limbs == 4 && std::is_same<Signed, unsigned>::value && detail::is_unsigned<T>::value && sizeof(T) <= sizeof(uint32_t))
+        if (sizeof(T) > sizeof(limb_type))
         {
-            GINT_MODZERO_CHECK(rhs == 0);
-            return rhs == 0 ? lhs : rem_by_positive_limb(lhs, static_cast<uint32_t>(rhs));
+            if (Bits == 64)
+            {
+                if (detail::is_unsigned<T>::value && (u128(rhs) >> 64))
+                    return Remainder ? lhs : Int();
+                const __int128 a = static_cast<__int128>(lhs);
+                const __int128 d = static_cast<__int128>(rhs);
+                return Int(Remainder ? a % d : a / d);
+            }
+            return div_or_mod<Remainder>(lhs, Int(rhs));
         }
-        if (Int::template is_int64_with_int128<T>())
-            return divmod_int64_int128<true>(static_cast<signed_limb_type>(lhs.storage_.limb(0)), rhs);
-        if (Int::outside_uint64_operand_range(rhs))
-            return Int(static_cast<T>(lhs.storage_.limb(0)) % rhs);
-        GINT_MODZERO_CHECK(rhs == 0);
-        if (GINT_UNLIKELY(rhs == 0))
-            return lhs;
-        if (Int::needs_unsigned_signed_promotion(rhs))
-            return Int(Promoted(lhs) % Promoted(rhs));
-        // For unsigned integers, mimic native casts: reinterpret negative divisors as their two's complement magnitude.
-        if (std::is_same<Signed, unsigned>::value && detail::is_signed<T>::value && static_cast<__int128>(rhs) < 0)
-            return lhs % Int(rhs);
-        if (Int::fits_signed_limb(rhs))
-            return lhs % static_cast<signed_limb_type>(rhs);
-        return lhs % Int(rhs);
+
+        const bool negative = detail::is_signed<T>::value && static_cast<__int128>(rhs) < 0;
+        if (!Int::is_signed)
+        {
+            if (negative)
+                return div_or_mod<Remainder>(lhs, Int(rhs));
+            Int q(typename Int::uninitialized_tag{});
+            const limb_type r = div_small<!Remainder>(lhs, limb_type(rhs), &q);
+            return Remainder ? Int(r) : q;
+        }
+        const limb_type magnitude = negative ? -limb_type(rhs) : limb_type(rhs);
+        if ((magnitude & (magnitude - 1)) == 0)
+        {
+            const limb_type low = lhs.storage_.words[0] & (magnitude - 1);
+            const limb_type sign = limb_type(signed_limb_type(lhs.storage_.words[limbs - 1]) >> 63);
+            const bool adjust = (sign & low) != 0;
+            if (Remainder)
+                return Int(signed_limb_type(low - (adjust ? magnitude : 0)));
+            if (magnitude == 1)
+                return negative ? -lhs : lhs;
+            const unsigned s = __builtin_ctzll(magnitude);
+            Int result;
+            const limb_type mask = -limb_type(negative);
+            const limb_type carry = negative != adjust;
+            for (size_t i = 0; i + 1 < limbs; ++i)
+                result.storage_.words[i] = limb_type(((u128(lhs.storage_.words[i + 1]) << 64) | lhs.storage_.words[i]) >> s) ^ mask;
+            result.storage_.words[limbs - 1] = limb_type(signed_limb_type(lhs.storage_.words[limbs - 1]) >> s) ^ mask;
+            result += carry;
+            return result;
+        }
+        return positive_limb<Remainder>(lhs, magnitude, negative);
     }
 
     template <bool Remainder, typename T>
     static Int reverse_scalar(T lhs, const Int & rhs)
     {
-        if (Int::template is_int64_with_int128<T>())
-            return divmod_int64_int128<Remainder>(lhs, static_cast<signed_limb_type>(rhs.storage_.limb(0)));
-        if (Int::outside_uint64_operand_range(lhs) && rhs.storage_.limb(0) != 0)
-        {
-            const T divisor = static_cast<T>(rhs.storage_.limb(0));
-            return Int(Remainder ? lhs % divisor : lhs / divisor);
-        }
-        if (Int::needs_unsigned_signed_promotion(lhs))
-            return Int(Remainder ? Promoted(lhs) % Promoted(rhs) : Promoted(lhs) / Promoted(rhs));
-        return Remainder ? Int(lhs) % rhs : Int(lhs) / rhs;
+        return div_or_mod<Remainder>(Int(lhs), rhs);
     }
 
-    // Keep the 256-bit unsigned dispatch and its bounded shift in the caller.
-    // The single-limb and multi-limb kernels retain their own inline boundaries.
-    static GINT_FORCE_INLINE Int div_unsigned_256(const Int & lhs, const Int & rhs)
+    template <bool NeedShift = true>
+    static GINT_FORCE_INLINE int power_mask(const Int & value, Int & mask) noexcept
+    {
+        const bool negative = Int::is_signed && (value.storage_.words[limbs - 1] >> 63);
+        // Compute abs(value) - 1 while locating the first nonzero limb.
+        // Positive values borrow across zeros. For negative ones the mask is ~value.
+        limb_type any = 0, overlap = 0;
+        size_t at = 0;
+        for (size_t j = 0; j < limbs; ++j)
+        {
+            const limb_type x = value.storage_.words[j];
+            const limb_type dec = x - (any == 0);
+            const limb_type magnitude = negative ? ~dec : x;
+            mask.storage_.words[j] = negative ? ~x : dec;
+            overlap |= magnitude & mask.storage_.words[j];
+            any |= magnitude;
+            at |= magnitude ? j : 0;
+        }
+        if (!any || overlap)
+            return -1;
+        return NeedShift ? int(at * 64) + __builtin_ctzll(any) : 0;
+    }
+
+    static GINT_FORCE_INLINE divmod_result<Int> by_power(const Int & lhs, const Int & rhs, const Int & mask, int shift) noexcept
+    {
+        const bool negative = Int::is_signed && (lhs.storage_.words[limbs - 1] >> 63);
+        const bool reverse = Int::is_signed && (rhs.storage_.words[limbs - 1] >> 63);
+        const Int q = (negative ? lhs + mask : lhs) >> (unsigned(shift) & (Bits - 1));
+        const Int r = lhs & mask;
+        return {reverse ? -q : q, negative && !r.is_zero() ? (r | ~mask) : r};
+    }
+
+    template <bool Remainder>
+    static GINT_FORCE_INLINE Int div_unsigned(const Int & lhs, const Int & rhs)
     {
         const size_t n = Int::used_limbs(rhs);
-        if (n <= 1)
+        if (GINT_UNLIKELY(n == 0))
         {
-            GINT_DIVZERO_CHECK(n == 0);
-            return n == 0 ? Int() : div_by_positive_limb(lhs, rhs.storage_.words[0]);
+            if (Remainder)
+                GINT_MODZERO_CHECK(true);
+            else
+                GINT_DIVZERO_CHECK(true);
+            return Remainder ? lhs : Int();
         }
-        const limb_type top = rhs.storage_.words[n - 1];
-        if ((top & (top - 1)) == 0)
-        {
-            limb_type lower = 0;
-            for (size_t i = 0; i < n - 1; ++i)
-                lower |= rhs.storage_.words[i];
-            if (lower == 0)
-                return Int::shift_right_value(lhs, static_cast<int>((n - 1) * 64) + __builtin_ctzll(top));
-        }
+        // All one-limb magnitudes were handled in div_or_mod.
+        constexpr auto output = Remainder ? division_output::remainder : division_output::quotient;
+        return div_multi<output>(lhs, rhs, n, nullptr);
+    }
+
+    template <division_output Mode>
+    static GINT_X86_GCC_OUTLINE Int div_multi(const Int & lhs, const Int & rhs, size_t n, Int * remainder)
+    {
         if (n == 2)
-            return div_large_2(lhs, rhs);
+            return div_large_2<Mode>(lhs, rhs, remainder);
         if (n == 3)
-            return div_large_3(lhs, rhs);
-        return div_large_4(lhs, rhs);
-    }
-
-    static Int modulo(const Int & lhs, const Int & rhs)
-    {
-        GINT_MODZERO_CHECK(rhs.is_zero());
-        if (limbs == 1)
-            return divmod(lhs, rhs).remainder;
-        limb_type positive_limb_divisor;
-        if (positive_single_limb_value(rhs, positive_limb_divisor))
-            return rem_by_positive_limb(lhs, positive_limb_divisor);
-
-        if (std::is_same<Signed, signed>::value)
-        {
-            const bool rhs_neg = rhs.storage_.words[limbs - 1] >> 63;
-            // Keep the positive 512-bit fast path separate from GCC's signed magnitude path.
-            if (GINT_DETAIL_AARCH64_GCC && limbs == 8 && ((lhs.storage_.words[limbs - 1] | rhs.storage_.words[limbs - 1]) >> 63) == 0)
-                return rem_unsigned_magnitude_with_large_direct<true>(lhs, rhs);
-            if ((GINT_DETAIL_AARCH64_GCC && (limbs == 4 || limbs == 8)) || rhs_neg || (lhs.storage_.words[limbs - 1] >> 63))
-                return rem_signed_magnitude(lhs, rhs, rhs_neg);
-        }
-
-        return rem_unsigned_magnitude_with_large_direct<std::is_same<Signed, signed>::value>(lhs, rhs);
-    }
-
-    static bool positive_single_limb_value(const Int & v, limb_type & value) noexcept
-    {
-        value = v.storage_.words[0];
-        if (std::is_same<Signed, signed>::value && limbs == 1 && (value >> 63))
-            return false;
-        if (value == 0)
-            return false;
-        if (limbs == 1)
-            return true;
+            return div_large_3<Mode>(lhs, rhs, remainder);
         if (limbs == 4)
-            return v.storage_.limb(3) == 0 && v.storage_.limb(2) == 0 && v.storage_.limb(1) == 0;
+            return full_width<Mode>(lhs, rhs, remainder);
+        return div_large<Mode>(lhs, rhs, n, remainder);
+    }
 
-        limb_type high_or = 0;
-        for (size_t i = 1; i < limbs; ++i)
-            high_or |= v.storage_.words[i];
-        return high_or == 0;
+    using quotient_limb = typename std::conditional<Int::is_signed, signed_limb_type, limb_type>::type;
+
+    static GINT_FORCE_INLINE bool estimate(const Int & lhs, const Int & rhs, quotient_limb & result) noexcept
+    {
+        const limb_type x = lhs.storage_.words[limbs - 1];
+        const limb_type y = rhs.storage_.words[limbs - 1];
+        // In units of the top limb, the magnitudes lie in [a,a+1] and
+        // [b,b+1]. Complementing the top word of a negative value keeps
+        // the possible carry from its lower limbs inside those bounds.
+        const limb_type a = Int::is_signed ? x ^ limb_type(signed_limb_type(x) >> 63) : x;
+        const limb_type b = Int::is_signed ? y ^ limb_type(signed_limb_type(y) >> 63) : y;
+        if (!b)
+            return false;
+        if (!Int::is_signed && (a >> 1) < b)
+        {
+            result = a == b ? lhs >= rhs : a > b;
+            return true;
+        }
+        if (Int::is_signed && (a + 1) / 2 < b && (a + 1 - b) > 1)
+        {
+            result = quotient_limb(a > b) * ((x ^ y) >> 63 ? -1 : 1);
+            return true;
+        }
+        // With a = q*b + r, r >= q gives q*(b+1) <= a. The upper bound
+        // needs a+1 < (q+1)*b, or <= for a strictly smaller unsigned input.
+        const limb_type q = a / b;
+        const limb_type r = a % b;
+        if (GINT_UNLIKELY((r < q) | (Int::is_signed && r >= b - 1)))
+            return false;
+        result = (Int::is_signed && ((x ^ y) >> 63)) ? -quotient_limb(q) : quotient_limb(q);
+        return true;
+    }
+
+    static GINT_NOINLINE Int estimated_remainder(const Int & lhs, const Int & rhs, quotient_limb q) noexcept
+    {
+        if (q == 1)
+            return lhs - rhs;
+        if (Int::is_signed && q == quotient_limb(-1))
+            return lhs + rhs;
+        return Int::is_signed && signed_limb_type(q) < 0 ? lhs + rhs * limb_type(-q) : lhs - rhs * limb_type(q);
+    }
+
+    template <bool Remainder>
+    static GINT_FORCE_INLINE Int div_or_mod(const Int & lhs, const Int & rhs)
+    {
+        if (Bits == 64)
+        {
+            if (Remainder)
+                GINT_MODZERO_CHECK(rhs.is_zero());
+            const auto pair = divmod(lhs, rhs);
+            return Remainder ? pair.remainder : pair.quotient;
+        }
+        const limb_type d = rhs.storage_.words[0];
+        const bool rhs_neg = Int::is_signed && (rhs.storage_.words[limbs - 1] >> 63);
+        if (!d || (!Remainder && (d & (d - 1)) == 0))
+        {
+            Int mask;
+            const int shift = power_mask<!Remainder>(rhs, mask);
+            if (shift >= 0)
+            {
+                const auto qr = by_power(lhs, rhs, mask, shift);
+                return Remainder ? qr.remainder : qr.quotient;
+            }
+        }
+        if (Int::high_is(rhs.storage_, -limb_type(rhs_neg)) && d)
+        {
+            if (!Int::is_signed && Bits == 256 && Int::high_is(lhs.storage_, 0))
+                return Int(Remainder ? lhs.storage_.words[0] % d : lhs.storage_.words[0] / d);
+            return positive_limb<Remainder>(lhs, rhs_neg ? -d : d, rhs_neg);
+        }
+        return divide_wide<Remainder>(lhs, rhs, rhs_neg);
+    }
+
+    template <bool Remainder>
+    static inline Int divide_wide(const Int & lhs, const Int & rhs, bool rhs_neg)
+    {
+        quotient_limb q;
+        if (estimate(lhs, rhs, q))
+            return Remainder ? (q ? estimated_remainder(lhs, rhs, q) : lhs) : Int(q);
+        if (!Int::is_signed)
+            return div_unsigned<Remainder>(lhs, rhs);
+        const bool lhs_neg = lhs.storage_.words[limbs - 1] >> 63;
+        const Unsigned out = UnsignedOps::template div_unsigned<Remainder>(magnitude(lhs, lhs_neg), magnitude(rhs, rhs_neg));
+        return restore_sign(out, Remainder ? lhs_neg : lhs_neg != rhs_neg);
     }
 
     static Unsigned magnitude(const Int & value, bool negative) noexcept
@@ -3993,63 +3084,23 @@ struct division_ops
         return result;
     }
 
-    static bool is_power_of_two(const Int & v, int & bit_index) noexcept
-    {
-        bit_index = -1;
-        bool found = false;
-        for (size_t i = 0; i < limbs; ++i)
-        {
-            limb_type limb = v.storage_.words[i];
-            if (limb)
-            {
-                if (limb & (limb - 1))
-                    return false;
-                if (found)
-                    return false;
-                bit_index = static_cast<int>(i * 64 + __builtin_ctzll(limb));
-                found = true;
-            }
-        }
-        return found;
-    }
-
-    // With an incoming remainder below div, each reciprocal estimate needs at most one correction.
-    static GINT_FORCE_INLINE uint32_t divrem_reciprocal_half(uint32_t word, uint32_t div, uint64_t inv, uint64_t & rem) noexcept
-    {
-        const uint64_t numerator = (rem << 32) | word;
-        uint64_t q = static_cast<uint64_t>((u128(numerator) * inv) >> 64);
-        rem = numerator - q * div;
-        if (rem >= div)
-        {
-            ++q;
-            rem -= div;
-        }
-        return static_cast<uint32_t>(q);
-    }
-
-    static GINT_FORCE_INLINE u128 divrem_reciprocal(u128 numerator, limb_type div, u128 inv, u128 & rem) noexcept
-    {
-        u128 q = detail::mulhi_u128_no_middle_wrap(numerator, inv);
-        rem = numerator - q * div;
-        if (rem >= div)
-        {
-            ++q;
-            rem -= div;
-        }
-        return q;
-    }
-
-    static GINT_FORCE_INLINE limb_type divrem_reciprocal_limb(limb_type word, limb_type div, u128 inv, u128 & rem) noexcept
-    {
-        return static_cast<limb_type>(divrem_reciprocal((rem << 64) | word, div, inv, rem));
-    }
-
     // Store quotient limbs only for callers that request them.
 #if GINT_ARCH_X86_64
     template <bool WantQuotient>
     static GINT_FORCE_INLINE limb_type scan_divq(const Int & self, size_t n, limb_type div, Int * quotient) noexcept
     {
         limb_type rem = 0;
+        const limb_type first = self.storage_.words[n - 1];
+        // A two-word scan in a 256-bit value is cheaper without this shortcut.
+        // For wider types, a length check can serialize consecutive divisions.
+        // Test first < 2*div without overflow. The leading quotient is then 0 or 1.
+        if ((limbs > 4 || n > 2) && (first >> 1) < div)
+        {
+            --n;
+            rem = first - (-limb_type(first >= div) & div);
+            if (WantQuotient)
+                quotient->storage_.words[n] = first >= div;
+        }
         for (size_t i = n; i-- > 0;)
         {
             const limb_type q = detail::divrem_u128_u64(self.storage_.words[i], div, rem);
@@ -4058,374 +3109,187 @@ struct division_ops
         }
         return rem;
     }
-#else
-    template <bool WantQuotient>
-    static GINT_FORCE_INLINE limb_type scan_reciprocal_half(const Int & self, size_t n, uint32_t div, Int * quotient) noexcept
-    {
-        const uint64_t inv = ~uint64_t(0) / static_cast<uint64_t>(div);
-        uint64_t rem = 0;
-        for (size_t i = n; i-- > 0;)
-        {
-            const limb_type cur = self.storage_.words[i];
-            const uint32_t hi = divrem_reciprocal_half(static_cast<uint32_t>(cur >> 32), div, inv, rem);
-            const uint32_t lo = divrem_reciprocal_half(static_cast<uint32_t>(cur), div, inv, rem);
-            if (WantQuotient)
-                quotient->storage_.words[i] = (limb_type(hi) << 32) | lo;
-        }
-        return static_cast<limb_type>(rem);
-    }
 #endif
 
-    template <bool WantQuotient>
+    template <bool WantQuotient, typename R = limb_type>
     static GINT_FORCE_INLINE limb_type scan_reciprocal_limb(const Int & self, size_t n, limb_type div, u128 inv, Int * quotient) noexcept
     {
-        u128 rem = 0;
+        R rem = 0;
+        if (sizeof(R) == 16 || div > UINT32_MAX || __builtin_constant_p(div) || (GINT_ARCH_AARCH64 && limbs == 4))
+        {
+            const limb_type word = self.storage_.words[--n];
+            const limb_type q = word / div;
+            rem = word - q * div;
+            if (WantQuotient)
+                quotient->storage_.words[n] = q;
+        }
         for (size_t i = n; i-- > 0;)
         {
-            const limb_type q = divrem_reciprocal_limb(self.storage_.words[i], div, inv, rem);
+            const limb_type word = self.storage_.words[i];
+            const limb_type q = divide_reciprocal<limb_type>((u128(rem) << 64) | word, div, inv, rem);
             if (WantQuotient)
                 quotient->storage_.words[i] = q;
         }
         return static_cast<limb_type>(rem);
     }
 
-    template <size_t L = limbs, limb_type FixedDivisor = 0>
-    static typename std::enable_if<(L == 1), limb_type>::type div_mod_small(const Int & self, limb_type div, Int & quotient) noexcept
+    template <bool WantQuotient, limb_type Fixed = 0>
+    static GINT_FORCE_INLINE limb_type div_small(const Int & self, limb_type divisor, Int * quotient) noexcept
     {
-        if (FixedDivisor != 0)
-            div = FixedDivisor;
-        // SFINAE provides a dedicated implementation for single-limb integers,
-        // avoiding multi-limb code that would trigger -Warray-bounds warnings.
-        quotient = Int();
-        if (self.storage_.words[0] == 0)
-            return 0;
-        quotient.storage_.words[0] = static_cast<limb_type>(self.storage_.words[0] / div);
-        return static_cast<limb_type>(self.storage_.words[0] % div);
-    }
-
-    template <size_t L = limbs>
-    static typename std::enable_if<(L == 1), limb_type>::type mod_small(const Int & self, limb_type div) noexcept
-    {
-        return static_cast<limb_type>(self.storage_.words[0] % div);
-    }
-
-    template <size_t L = limbs, limb_type FixedDivisor = 0>
-    static typename std::enable_if<(L > 2), limb_type>::type div_mod_small(const Int & self, limb_type div, Int & quotient) noexcept
-    {
-        if (FixedDivisor != 0)
-            div = FixedDivisor;
-        // This overload is only instantiated for multi-limb integers, preventing
-        // compilers from inspecting out-of-bounds accesses in single-limb cases.
-        quotient = Int();
-        const size_t n = Int::used_limbs(self);
-        if (n == 0)
-            return 0;
-        // Callers handle zero divisors. Powers of two use a shift and mask.
+        // When requested, write every quotient limb, including zeros above
+        // the dividend. Callers can then pass uninitialized storage.
+        const limb_type div = Fixed ? Fixed : divisor;
         if ((div & (div - 1)) == 0)
         {
-            const unsigned s = static_cast<unsigned>(__builtin_ctzll(div));
-            if (s == 0)
+            const limb_type r = self.storage_.words[0] & (div - 1);
+            if (WantQuotient)
             {
-                quotient = self;
-            }
-            else
-            {
-                const limb_type mask = (limb_type(1) << s) - 1;
-                limb_type carry = 0;
-                for (size_t i = limbs; i-- > 0;)
+                const unsigned s = static_cast<unsigned>(__builtin_ctzll(div));
+                // Widen the incoming word so division by one (s == 0)
+                // never shifts a 64-bit word by its width.
+                for (size_t i = 0; i + 1 < limbs; ++i)
                 {
-                    const limb_type cur = self.storage_.words[i];
-                    quotient.storage_.words[i] = (cur >> s) | (carry << (64 - s));
-                    carry = cur & mask;
+                    const u128 high = u128(self.storage_.words[i + 1]) << 64;
+                    quotient->storage_.words[i] = (self.storage_.words[i] >> s) | limb_type(high >> s);
                 }
+                quotient->storage_.words[limbs - 1] = self.storage_.words[limbs - 1] >> s;
             }
-            return static_cast<limb_type>(self.storage_.words[0] & (div - 1));
+            return r;
+        }
+        size_t n = limbs;
+        if (WantQuotient)
+        {
+            // Clear leading pairs as we skip them. The decimal path can
+            // process a leading zero together with the next digit.
+            while (n > 2 && !(self.storage_.words[n - 1] | self.storage_.words[n - 2]))
+            {
+                quotient->storage_.words[--n] = 0;
+                quotient->storage_.words[--n] = 0;
+            }
+            if (!Fixed && n > 1 && !self.storage_.words[n - 1])
+                quotient->storage_.words[--n] = 0;
+        }
+        else
+            n = Int::used_limbs(self);
+        if (n <= 1)
+        {
+            const limb_type low = self.storage_.words[0];
+            if (WantQuotient)
+                quotient->storage_.words[0] = low / div;
+            return low % div;
+        }
+        if ((Fixed || __builtin_constant_p(div)) && div <= UINT64_C(10000000000000000000))
+        {
+            if (!WantQuotient && div <= UINT32_MAX)
+            {
+                const limb_type radix = (u128(1) << 64) % div;
+                u128 sum = self.storage_.words[0];
+                limb_type weight = radix;
+                for (size_t i = 1; i < limbs; ++i)
+                {
+                    sum += u128(self.storage_.words[i]) * weight;
+                    weight = weight * radix % div;
+                }
+                const u128 next = u128(radix) * limbs * div <= UINT64_MAX ? sum : limb_type(sum) + u128(limb_type(sum >> 64)) * radix;
+                const limb_type low = static_cast<limb_type>(next);
+                const limb_type folded = low + limb_type(next >> 64) * radix;
+                return (folded + (folded < low ? radix : 0)) % div;
+            }
+            // Small quotient-producing divisors use the cheaper 32-bit
+            // reduction below. Fixed divisors also serve decimal formatting.
+            if (Fixed || !WantQuotient)
+                return scan_reciprocal_limb<WantQuotient>(self, !Fixed && limbs == 4 ? 4 : n, div, ~u128(0) / div, quotient);
+        }
+        if (div <= UINT32_MAX)
+        {
+            // B = 2^64 = h*div + radix. The low word of floor(B^2/div)
+            // is floor(B*radix/div). The estimate misses by less than
+            // radix^3/(B*div) + 1, so its integer error is at most one.
+            const limb_type h = ~limb_type(0) / div;
+            const limb_type radix = -h * div;
+            const limb_type low = h * radix;
+            const limb_type approx = low + limb_type((u128(low) * radix) >> 64);
+            // The residual is in [0, 2*div). Adding 2^32 - div puts
+            // the correction bit at position 32 without a comparison.
+            const limb_type residual = -approx * div;
+            const limb_type lo = approx + ((residual + (limb_type(1) << 32) - div) >> 32);
+            // Delay remainder correction. Carrying r + div into the
+            // next step adds B to its quotient, leaving the low word intact.
+            limb_type r = 0;
+            for (size_t i = limbs == 4 ? 4 : n; i-- > 0;)
+            {
+                const limb_type word = self.storage_.words[i];
+                const u128 sum = u128(word) * h + u128(r) * lo;
+                const limb_type mid = limb_type(sum >> 64);
+                const limb_type q = r * h + mid;
+                r = word - q * div;
+                if (WantQuotient)
+                    quotient->storage_.words[i] = q + (r >= div);
+            }
+            return r >= div ? r - div : r;
         }
 #if GINT_ARCH_X86_64
-        // Unknown single-limb divisors use hardware divq. Fixed divisors such
-        // as 10^19 use a compile-time reciprocal, including at 1024 bits.
-        if (FixedDivisor == 0)
-            return scan_divq<true>(self, n, div, &quotient);
+        return scan_divq<WantQuotient>(self, n, div, quotient);
 #else
-        // Use a reciprocal estimate in base 2^32 for a 32-bit divisor.
-        if (div <= 0xFFFFFFFFULL)
-            return scan_reciprocal_half<true>(self, n, static_cast<uint32_t>(div), &quotient);
+        return scan_reciprocal_limb<WantQuotient, u128>(self, limbs == 4 ? 4 : n, div, ~u128(0) / div, quotient);
 #endif
-        // Use a reciprocal estimate with one correction for 64-bit divisors.
-        const u128 inv = ~u128(0) / static_cast<u128>(FixedDivisor != 0 ? FixedDivisor : div);
-        // Unroll for common 256-bit case (4 limbs) to reduce loop overhead
-        if (limbs == 4)
-        {
-            switch (n)
-            {
-                case 1: {
-                    u128 rem;
-                    const u128 q = divrem_reciprocal(self.storage_.words[0], div, inv, rem);
-                    quotient.storage_.words[0] = static_cast<limb_type>(q);
-                    return static_cast<limb_type>(rem);
-                }
-                case 2: {
-                    u128 rem;
-                    const u128 q
-                        = divrem_reciprocal((static_cast<u128>(self.storage_.words[1]) << 64) | self.storage_.words[0], div, inv, rem);
-                    quotient.storage_.words[0] = static_cast<limb_type>(q);
-                    quotient.storage_.words[1] = static_cast<limb_type>(q >> 64);
-                    return static_cast<limb_type>(rem);
-                }
-                case 3: {
-                    u128 rem = 0;
-                    quotient.storage_.words[2] = divrem_reciprocal_limb(self.storage_.words[2], div, inv, rem);
-                    quotient.storage_.words[1] = divrem_reciprocal_limb(self.storage_.words[1], div, inv, rem);
-                    quotient.storage_.words[0] = divrem_reciprocal_limb(self.storage_.words[0], div, inv, rem);
-                    return static_cast<limb_type>(rem);
-                }
-                case 4:
-                default: {
-                    u128 rem = 0;
-                    quotient.storage_.words[3] = divrem_reciprocal_limb(self.storage_.words[3], div, inv, rem);
-                    quotient.storage_.words[2] = divrem_reciprocal_limb(self.storage_.words[2], div, inv, rem);
-                    quotient.storage_.words[1] = divrem_reciprocal_limb(self.storage_.words[1], div, inv, rem);
-                    quotient.storage_.words[0] = divrem_reciprocal_limb(self.storage_.words[0], div, inv, rem);
-                    return static_cast<limb_type>(rem);
-                }
-            }
-        }
-        return scan_reciprocal_limb<true>(self, n, div, inv, &quotient);
     }
 
     template <limb_type Divisor>
     static limb_type div_mod_small_constant(const Int & self, Int & quotient) noexcept
     {
-        return div_mod_small<limbs, Divisor>(self, Divisor, quotient);
+        return div_small<true, Divisor>(self, Divisor, &quotient);
     }
 
-    template <size_t L = limbs, typename Divisor>
-    static typename std::enable_if<(L > 1), limb_type>::type mod_small(const Int & self, Divisor div) noexcept
+    // Keep the long scan out of the short signed path. Otherwise x86 GCC
+    // can evaluate both quotients even for a constant divisor.
+    template <bool Remainder>
+    static GINT_X86_GCC_OUTLINE Int divide_magnitude(const Int & lhs, limb_type divisor, bool reverse) noexcept
     {
-        const size_t n = Int::used_limbs(self);
-        if (n == 0)
-            return 0;
-
-        if ((div & (div - 1)) == 0)
-            return static_cast<limb_type>(self.storage_.words[0] & (div - 1));
-
-#if GINT_ARCH_X86_64
-        return scan_divq<false>(self, n, div, nullptr);
-#else
-        if (sizeof(Divisor) <= 4 || div <= 0xFFFFFFFFULL)
-            return scan_reciprocal_half<false>(self, n, static_cast<uint32_t>(div), nullptr);
-
-        const u128 inv = ~u128(0) / static_cast<u128>(div);
-        return scan_reciprocal_limb<false>(self, n, div, inv, nullptr);
-#endif
-    }
-
-    static signed_limb_type div_mod_small(const Int & self, signed_limb_type div, Int & quotient) noexcept
-    {
-        Int tmp = self;
-        bool lhs_neg = false;
-        if (std::is_same<Signed, signed>::value && (tmp.storage_.words[limbs - 1] >> 63))
-        {
-            Int::negate_in_place(tmp);
-            lhs_neg = true;
-        }
-        bool div_neg = div < 0;
-        limb_type abs_div = static_cast<limb_type>(div);
-        if (div_neg)
-            abs_div = limb_type(0) - abs_div;
-        signed_limb_type rem = static_cast<signed_limb_type>(div_mod_small(tmp, abs_div, quotient));
-        if (lhs_neg)
-            rem = -rem;
-        if (lhs_neg != div_neg)
-            Int::negate_in_place(quotient);
-        return rem;
-    }
-
-    // The operands already hold their magnitudes. A signed minimum has
-    // the same bit pattern as its magnitude in the unsigned domain.
-    static GINT_HIDDEN_VISIBILITY Int div_unsigned_path(const Int & lhs_value, const Int & rhs_value, bool negative)
-    {
-        const Unsigned lhs_mag(lhs_value);
-        const Unsigned divisor_mag(rhs_value);
-        Unsigned quotient_mag;
-        size_t divisor_limbs = Unsigned::used_limbs(divisor_mag);
-        GINT_DIVZERO_CHECK(divisor_limbs == 0);
-        if (divisor_limbs == 1)
-        {
-            UnsignedOps::div_mod_small(lhs_mag, divisor_mag.storage_.words[0], quotient_mag);
-        }
-        else
-        {
-            int pow_bit;
-            if (UnsignedOps::is_power_of_two(divisor_mag, pow_bit))
-            {
-                quotient_mag = lhs_mag >> pow_bit;
-            }
-            else if (divisor_limbs == 2)
-            {
-                quotient_mag = UnsignedOps::div_large_2(lhs_mag, divisor_mag);
-            }
-            else if (divisor_limbs == 3)
-            {
-                quotient_mag = UnsignedOps::div_large_3(lhs_mag, divisor_mag);
-            }
-            else
-            {
-                quotient_mag = UnsignedOps::div_large(lhs_mag, divisor_mag, divisor_limbs);
-            }
-        }
-
-        return restore_sign(quotient_mag, negative);
-    } // LCOV_EXCL_LINE
-
-    template <bool WantRemainder>
-    static Int divmod_int64_int128(__int128 lhs, __int128 rhs)
-    {
-        const signed_limb_type a = static_cast<signed_limb_type>(lhs);
-        const signed_limb_type b = static_cast<signed_limb_type>(rhs);
-        // For a zero divisor or -1, the low word of lhs determines the fixed-width result.
-        // Handling both here keeps the native 128-bit operations below defined at INT128_MIN.
-        if ((lhs == a && rhs == b) || rhs == 0 || rhs == -1)
-            return WantRemainder ? Int(a) % b : Int(a) / b;
-        return WantRemainder ? Int(lhs % rhs) : Int(lhs / rhs);
-    }
-
-    static bool positive_power_of_two_value(const Int & v, int & bit_index) noexcept
-    {
-        if (std::is_same<Signed, signed>::value && (v.storage_.words[limbs - 1] >> 63))
-            return false;
-        return is_power_of_two(v, bit_index);
-    }
-
-    template <size_t L = limbs>
-    static GINT_FORCE_INLINE typename std::enable_if<(L >= 16), bool>::type
-    positive_power_of_two_fastpath_divisor(const Int & v, int & bit_index) noexcept
-    {
-        return v.storage_.words[0] == 0 && positive_power_of_two_value(v, bit_index);
-    }
-
-    template <size_t L = limbs>
-    static GINT_FORCE_INLINE typename std::enable_if<(L < 16), bool>::type
-    positive_power_of_two_fastpath_divisor(const Int &, int &) noexcept
-    {
-        return false;
-    }
-
-    static GINT_FORCE_INLINE Int div_by_positive_power_of_two(Int lhs, int pow_bit) noexcept
-    {
-        if (std::is_same<Signed, signed>::value && (lhs.storage_.words[limbs - 1] >> 63))
-        {
-            const limb_type min_magnitude = static_cast<limb_type>(1ULL << 63);
-            if (GINT_UNLIKELY(lhs.storage_.words[limbs - 1] == min_magnitude && Int::is_min_value(lhs)))
-                return div_unsigned_path(lhs, Int(1) << pow_bit, true);
-            Int::negate_in_place(lhs);
-            Int result = lhs >> pow_bit;
-            Int::negate_in_place(result);
-            return result;
-        }
-        return lhs >> pow_bit;
-    }
-
-    static Int div_by_positive_limb(Int lhs, limb_type divisor) noexcept
-    {
-        Int result;
-        if (std::is_same<Signed, signed>::value && (lhs.storage_.words[limbs - 1] >> 63))
-        {
-            Int::negate_in_place(lhs);
-            div_mod_small(lhs, divisor, result);
-            Int::negate_in_place(result);
-            return result;
-        }
-
-        div_mod_small(lhs, divisor, result);
-        return result;
-    }
-
-    template <typename Divisor>
-    static Int rem_by_positive_limb(const Int & lhs, Divisor divisor) noexcept
-    {
-        if (std::is_same<Signed, signed>::value && (lhs.storage_.words[limbs - 1] >> 63))
-        {
-            return -Int(UnsignedOps::mod_small(magnitude(lhs, true), divisor));
-        }
-
-        return Int(mod_small(lhs, divisor));
-    }
-
-    static GINT_FORCE_INLINE Int rem_signed_magnitude(const Int & lhs, const Int & rhs, bool rhs_neg) noexcept
-    {
-        const bool lhs_neg = lhs.storage_.words[limbs - 1] >> 63;
-        const Unsigned lhs_mag = magnitude(lhs, lhs_neg);
-        const Unsigned rhs_mag = magnitude(rhs, rhs_neg);
-
-        // x86-64 GCC favors quotient reconstruction for 1024-bit signed magnitudes.
-        const Unsigned rem_mag = GINT_DETAIL_X86_64_GCC && limbs == 16
-            ? UnsignedOps::rem_unsigned_magnitude(lhs_mag, rhs_mag)
-            : UnsignedOps::template rem_unsigned_magnitude_with_large_direct<true>(lhs_mag, rhs_mag);
-        return restore_sign(rem_mag, lhs_neg);
-    }
-
-    static Int rem_unsigned_magnitude(const Int & lhs, const Int & divisor) noexcept
-    {
+        const bool negative = Int::is_signed && (lhs.storage_.words[limbs - 1] >> 63);
         Int result(typename Int::uninitialized_tag{});
-        size_t divisor_limbs = Int::used_limbs(divisor);
-
-        if (divisor_limbs == 1)
-        {
-            for (size_t i = 1; i < limbs; ++i)
-                result.storage_.words[i] = 0;
-            result.storage_.words[0] = mod_small(lhs, divisor.storage_.words[0]);
-            return result;
-        }
-
-        int pow_bit;
-        if (is_power_of_two(divisor, pow_bit))
-        {
-            result = lhs & (divisor - Int(1));
-            return result;
-        }
-
-        if (limbs == 4 && divisor_limbs == 4)
-            return rem_large_4(lhs, divisor);
-
-        Int quotient;
-        if (divisor_limbs == 2)
-            quotient = div_large_2(lhs, divisor);
-        else if (divisor_limbs == 3)
-            quotient = div_large_3(lhs, divisor);
-        else
-            quotient = div_large(lhs, divisor, divisor_limbs);
-
-        result = lhs;
-        quotient *= divisor;
-        result -= quotient;
+        const limb_type r = negative ? div_small<!Remainder>(-lhs, divisor, &result) : div_small<!Remainder>(lhs, divisor, &result);
+        if (Remainder)
+            result = Int(negative ? -__int128(r) : __int128(r));
+        else if (negative != reverse)
+            Int::negate_in_place(result);
         return result;
     }
 
-    // Keep separate instantiations for signed magnitudes and regular unsigned modulo.
-    // Sharing one instantiation regresses GCC code generation at 1024 bits.
-    template <bool SignedOperands>
-    static Int rem_unsigned_magnitude_with_large_direct(const Int & lhs, const Int & divisor) noexcept
+    template <bool Remainder>
+    static inline Int positive_limb(const Int & lhs, limb_type divisor, bool reverse) noexcept
     {
-        constexpr size_t next_high = limbs >= 2 ? limbs - 2 : 0;
-        if ((limbs >= 8 || (GINT_DETAIL_AARCH64_GCC && limbs == 4))
-            && GINT_UNLIKELY((divisor.storage_.words[limbs - 1] | divisor.storage_.words[next_high]) != 0))
+        if (Remainder && Int::is_signed && __builtin_constant_p(divisor) && divisor <= UINT32_MAX)
         {
-            const size_t divisor_limbs = Int::used_limbs(divisor);
-            int pow_bit;
-            if (is_power_of_two(divisor, pow_bit))
-                return lhs & (divisor - Int(1));
-            return rem_large(lhs, divisor, divisor_limbs);
+            limb_type bias = 1;
+            for (size_t i = 0; i < limbs; ++i)
+                bias = (bias * limb_type((u128(1) << 64) % divisor)) % divisor;
+            const limb_type rem = div_small<false>(lhs, divisor, nullptr);
+            if (lhs.storage_.words[limbs - 1] >> 63)
+                return Int(signed_limb_type(rem - bias - (rem > bias ? divisor : 0)));
+            return Int(rem);
         }
-        return rem_unsigned_magnitude(lhs, divisor);
+        // Keep the short UInt256 scan on x86. Narrowing is useful when
+        // it avoids a long scan or a signed wide magnitude conversion.
+        if (Bits > 64 && (Int::is_signed || !GINT_ARCH_X86_64 || Bits > 256))
+        {
+            const __int128 value = static_cast<__int128>(lhs);
+            if (Int::high_is(lhs.storage_, Int::is_signed ? limb_type(value >> 127) : 0, 2))
+            {
+                const bool neg = Int::is_signed && value < 0;
+                const u128 magnitude = neg ? -u128(value) : u128(value);
+                const u128 result = Remainder ? magnitude % divisor : magnitude / divisor;
+                return neg != (!Remainder && reverse) ? Int(__int128(-result)) : Int(result);
+            }
+        }
+        return divide_magnitude<Remainder>(lhs, divisor, reverse);
     }
 
     // Left-shift an array of limbs by 'shift' bits (0..63) into dst, returning the carry-out limb.
     // The source and destination may alias; the operation proceeds from low to high.
-    template <bool CopyUnshifted = true>
     static GINT_FORCE_INLINE limb_type lshift_limbs_to(const limb_type * src, size_t n, limb_type * dst, int shift) noexcept
     {
-        if (CopyUnshifted && !shift)
+        if (!shift)
         {
             for (size_t i = 0; i < n; ++i)
                 dst[i] = src[i];
@@ -4437,826 +3301,406 @@ struct division_ops
         {
             const limb_type cur = src[i];
             dst[i] = (cur << shift) | carry;
-            carry = shift ? static_cast<limb_type>(cur >> (64 - shift)) : 0;
+            carry = cur >> (64 - shift);
         }
         return carry;
     }
 
     static GINT_FORCE_INLINE limb_type left_shifted_limb_at(const limb_type * src, size_t i, int shift) noexcept
     {
-        limb_type cur = src[i];
-        if (shift == 0)
-            return cur;
-        limb_type prev = i == 0 ? 0 : src[i - 1];
-        return static_cast<limb_type>((cur << shift) | (prev >> (64 - shift)));
+        return Int::shift_left_pair(src[i], i ? src[i - 1] : 0, shift);
     }
 
-    static bool mul_by_limb_greater_than(const Int & lhs, const Int & divisor, size_t div_limbs, limb_type q) noexcept
+    // high < top and top has its high bit set.
+    static GINT_FORCE_INLINE limb_type normalized_quotient(limb_type high, limb_type low, limb_type top, limb_type & rem) noexcept
     {
-        if (q == 0)
-            return false;
-
-        std::array<limb_type, limbs + 1> product;
-        unsigned __int128 carry = 0;
-        for (size_t i = 0; i < div_limbs; ++i)
+        if (top == (limb_type(1) << 63))
         {
-            unsigned __int128 p = static_cast<unsigned __int128>(divisor.storage_.words[i]) * q + carry;
-            product[i] = static_cast<limb_type>(p);
-            carry = p >> 64;
+            rem = low & (top - 1);
+            return (high << 1) | (low >> 63);
         }
-        if (carry != 0)
-            return true;
-
-        for (size_t i = div_limbs; i-- > 0;)
-        {
-            if (product[i] != lhs.storage_.words[i])
-                return product[i] > lhs.storage_.words[i];
-        }
-        return false;
+#if GINT_ARCH_X86_64
+        rem = high;
+        return detail::divrem_u128_u64(low, top, rem);
+#else
+        const limb_type q = static_cast<limb_type>(((u128(high) << 64) | low) / top);
+        rem = low - q * top;
+        return q;
+#endif
     }
 
-    // Estimate a one-limb quotient for operands with the same used length of at least two limbs.
-    static GINT_FORCE_INLINE limb_type estimate_single_limb_quotient(const Int & lhs, const Int & divisor, size_t div_limbs) noexcept
+    // For B = 2^64 and B/2 <= d < B this returns floor((B^2-1)/d) - B.
+    static GINT_FORCE_INLINE limb_type inverse_limb(limb_type d) noexcept
     {
-        const int shift = __builtin_clzll(divisor.storage_.words[div_limbs - 1]);
-        const limb_type vtop = left_shifted_limb_at(divisor.storage_.words, div_limbs - 1, shift);
-        const limb_type vnext = left_shifted_limb_at(divisor.storage_.words, div_limbs - 2, shift);
-        const limb_type utop = shift ? static_cast<limb_type>(lhs.storage_.words[div_limbs - 1] >> (64 - shift)) : 0;
-        const limb_type unext = left_shifted_limb_at(lhs.storage_.words, div_limbs - 1, shift);
-        const limb_type uthird = left_shifted_limb_at(lhs.storage_.words, div_limbs - 2, shift);
-
-        u128 numerator = (static_cast<u128>(utop) << 64) | unext;
-        u128 qhat = numerator / vtop;
-        u128 rhat = numerator - qhat * vtop;
-        while (qhat == (static_cast<u128>(1) << 64) || qhat * vnext > ((rhat << 64) | uthird))
-        {
-            --qhat;
-            rhat += vtop;
-            if (rhat >= (static_cast<u128>(1) << 64))
-                break;
-        }
-
-        return static_cast<limb_type>(qhat);
+        if (GINT_UNLIKELY((d << 1) == 0))
+            return ~limb_type(0);
+#if GINT_ARCH_X86_64
+        limb_type rem = ~d;
+        return detail::divrem_u128_u64(~limb_type(0), d, rem);
+#else
+        return static_cast<limb_type>(~u128(0) / d);
+#endif
     }
 
-    static Int div_large_single_limb_quotient(const Int & lhs, const Int & divisor, size_t div_limbs) noexcept
+    template <typename R>
+    static GINT_FORCE_INLINE limb_type estimate_normalized(limb_type hi, limb_type lo, limb_type d, limb_type inv, R & rem) noexcept
     {
-        Int quotient;
-        if (div_limbs < 2)
-            return quotient;
+        const u128 product = u128(hi) * inv + lo;
+        limb_type q = hi + 1 + limb_type(product >> 64);
+        limb_type r = lo - q * d;
+        const limb_type over = r > limb_type(product);
+        q -= over;
+        r += -over & d;
+        if (GINT_UNLIKELY(r >= d))
+        {
+            ++q;
+            r -= d;
+        }
+        rem = r;
+        return q;
+    }
 
-        limb_type q = estimate_single_limb_quotient(lhs, divisor, div_limbs);
-        while (mul_by_limb_greater_than(lhs, divisor, div_limbs, q))
+    static GINT_FORCE_INLINE limb_type trial_digit(limb_type hi, limb_type lo, limb_type d, limb_type inv, u128 & rem) noexcept
+    {
+        if (GINT_UNLIKELY(hi == d))
+        {
+            rem = u128(lo) + d;
+            return ~limb_type(0);
+        }
+        if (d == (limb_type(1) << 63))
+        {
+            rem = lo & (d - 1);
+            return (hi << 1) | (lo >> 63);
+        }
+        return estimate_normalized(hi, lo, d, inv, rem);
+    }
+
+    template <bool Write = true>
+    static GINT_FORCE_INLINE limb_type sub_multiple(limb_type * u, const limb_type * v, size_t n, limb_type q) noexcept
+    {
+        limb_type borrow = 0;
+        for (size_t i = 0; i < n; ++i)
+        {
+            // Complementing the minuend turns subtraction into addition.
+            // For B = 2^64 the sum is at most (B-1)^2 + 2(B-1) = B^2-1.
+            const u128 product = u128(q) * v[i] + borrow + ~u[i];
+            if (Write)
+                u[i] = ~limb_type(product);
+            borrow = limb_type(product >> 64);
+        }
+        return borrow;
+    }
+
+    static GINT_X86_GCC_OUTLINE bool add_back(limb_type * u, const limb_type * v, size_t n) noexcept
+    {
+        u128 carry = 0;
+        for (size_t i = 0; i < n; ++i)
+        {
+            const u128 sum = u128(u[i]) + v[i] + carry;
+            u[i] = static_cast<limb_type>(sum);
+            carry = sum >> 64;
+        }
+        return carry != 0;
+    }
+
+    // The dividend fits in n limbs, the divisor uses exactly n >= 2.
+    template <bool WantRemainder>
+    static GINT_FORCE_INLINE limb_type single_quotient(Int & lhs, const Int & divisor, size_t n) noexcept
+    {
+        const limb_type a = lhs.storage_.words[n - 1];
+        const limb_type b = divisor.storage_.words[n - 1];
+        if (a < b)
+            return 0;
+        if (a - b < b)
+        {
+            if (a == b && lhs < divisor)
+                return 0;
+            if (WantRemainder)
+                lhs -= divisor;
+            return 1;
+        }
+
+        limb_type q;
+        if (b >> 32)
+        {
+            q = a / b;
+            if (!WantRemainder && a % b >= q)
+                return q;
+        }
+        else
+        {
+            const int s = __builtin_clzll(b);
+            const limb_type top = left_shifted_limb_at(divisor.storage_.words, n - 1, s);
+            const limb_type low = left_shifted_limb_at(lhs.storage_.words, n - 1, s);
+            limb_type rem;
+            q = normalized_quotient(a >> (64 - s), low, top, rem);
+            // The omitted fraction of the divisor is below one. A second
+            // correction is possible only when the estimate exceeds its top word.
+            if (!WantRemainder && rem >= q)
+                return q;
+            if (GINT_UNLIKELY(q > top)
+                && u128(q) * left_shifted_limb_at(divisor.storage_.words, n - 2, s)
+                    > ((u128(rem) << 64) | left_shifted_limb_at(lhs.storage_.words, n - 2, s)))
+                --q;
+        }
+
+        if (sub_multiple<WantRemainder>(lhs.storage_.words, divisor.storage_.words, n, q))
+        {
             --q;
-        quotient.storage_.words[0] = q;
-        return quotient;
+            if (WantRemainder)
+                add_back(lhs.storage_.words, divisor.storage_.words, n);
+        }
+        return q;
     }
 
-    enum class div_large_mode
-    {
-        quotient_only,
-        remainder_only,
-        quotient_and_remainder,
-    };
-
-    template <div_large_mode Mode>
+    template <division_output Mode>
     static GINT_FORCE_INLINE Int
     div_large_core(const Int & lhs, const Int & divisor, size_t v_limbs, size_t u_limbs, Int * remainder) noexcept
     {
         Int result;
         if (GINT_UNLIKELY(v_limbs == 0) || u_limbs < v_limbs)
         {
-            if (Mode == div_large_mode::quotient_and_remainder)
+            if (Mode == division_output::both)
                 *remainder = lhs;
-            return Mode == div_large_mode::remainder_only ? lhs : result;
+            return Mode == division_output::remainder ? lhs : result;
         }
 
         std::array<limb_type, limbs + 1> u;
-        std::array<limb_type, limbs + 1> v;
+        std::array<limb_type, limbs> v;
 
         int shift = __builtin_clzll(divisor.storage_.words[v_limbs - 1]);
-        limb_type carry = lshift_limbs_to(lhs.storage_.words, u_limbs, u.data(), shift);
-        u[u_limbs] = carry;
+        u[u_limbs] = lshift_limbs_to(lhs.storage_.words, u_limbs, u.data(), shift);
 
-        carry = lshift_limbs_to(divisor.storage_.words, v_limbs, v.data(), shift);
+        lshift_limbs_to(divisor.storage_.words, v_limbs, v.data(), shift);
 
+        const limb_type top = v[v_limbs - 1];
+        const limb_type inv = inverse_limb(top);
         for (int j = static_cast<int>(u_limbs - v_limbs); j >= 0; --j)
         {
-            unsigned __int128 numerator = (static_cast<unsigned __int128>(u[j + v_limbs]) << 64) | u[j + v_limbs - 1];
-            // Single 128/64 division: compute quotient, derive remainder by multiply-back
-            unsigned __int128 qhat = numerator / v[v_limbs - 1];
-            unsigned __int128 rhat = numerator - qhat * v[v_limbs - 1];
-
-            if (v_limbs > 1)
+            const limb_type high = u[j + v_limbs], low = u[j + v_limbs - 1];
+            u128 rhat;
+            limb_type qhat = trial_digit(high, low, top, inv, rhat);
+            const limb_type borrow = sub_multiple(u.data() + j, v.data(), v_limbs - 1, qhat);
+            u[j + v_limbs - 1] = static_cast<limb_type>(rhat) - borrow;
+            if (rhat < borrow)
             {
-                while (qhat == (static_cast<unsigned __int128>(1) << 64) || qhat * v[v_limbs - 2] > ((rhat << 64) | u[j + v_limbs - 2]))
-                {
+                // The trial digit is at most two high. A carry out cancels the borrow.
+                do
                     --qhat;
-                    rhat += v[v_limbs - 1];
-                    if (rhat >= (static_cast<unsigned __int128>(1) << 64))
-                        break;
-                }
+                while (!add_back(u.data() + j, v.data(), v_limbs));
             }
-
-            unsigned __int128 borrow = 0;
-            for (size_t i = 0; i < v_limbs; ++i)
-            {
-                unsigned __int128 p = qhat * v[i] + borrow;
-                if (u[j + i] < static_cast<limb_type>(p))
-                {
-                    u[j + i] = static_cast<limb_type>(static_cast<unsigned __int128>(u[j + i]) - p);
-                    borrow = (p >> 64) + 1;
-                }
-                else
-                {
-                    u[j + i] = static_cast<limb_type>(static_cast<unsigned __int128>(u[j + i]) - p);
-                    borrow = p >> 64;
-                }
-            }
-            if (static_cast<unsigned __int128>(u[j + v_limbs]) < borrow)
-            {
-                unsigned __int128 carry2 = 0;
-                for (size_t i = 0; i < v_limbs; ++i)
-                {
-                    unsigned __int128 t2 = static_cast<unsigned __int128>(u[j + i]) + v[i] + carry2;
-                    u[j + i] = static_cast<limb_type>(t2);
-                    carry2 = t2 >> 64;
-                }
-                u[j + v_limbs] = static_cast<limb_type>(static_cast<unsigned __int128>(u[j + v_limbs]) + carry2);
-                --qhat;
-            }
-            else
-            {
-                u[j + v_limbs] = static_cast<limb_type>(static_cast<unsigned __int128>(u[j + v_limbs]) - borrow);
-            }
-            if (Mode != div_large_mode::remainder_only)
+            if (Mode != division_output::remainder)
                 result.storage_.words[j] = static_cast<limb_type>(qhat);
         }
 
-        if (Mode != div_large_mode::quotient_only)
+        if (Mode != division_output::quotient)
         {
-            Int & output = Mode == div_large_mode::remainder_only ? result : *remainder;
-            if (shift == 0)
-            {
-                for (size_t i = 0; i < v_limbs; ++i)
-                    output.storage_.words[i] = u[i];
-            }
-            else
-            {
-                const int inv_shift = 64 - shift;
-                for (size_t i = 0; i < v_limbs; ++i)
-                {
-                    const limb_type next = (i + 1 < v_limbs) ? u[i + 1] : 0;
-                    output.storage_.words[i] = (u[i] >> shift) | (next << inv_shift);
-                }
-            }
-            if (Mode == div_large_mode::quotient_and_remainder)
-            {
-                for (size_t i = v_limbs; i < limbs; ++i)
-                    output.storage_.words[i] = 0;
-            }
+            Int & output = Mode == division_output::remainder ? result : *remainder;
+            store_remainder(output, u.data(), shift, v_limbs);
         }
         return result;
     }
 
-    template <bool WantRemainder>
-    static GINT_NOINLINE Int div_or_rem_large_core(Int lhs, const Int & divisor, size_t v_limbs, size_t u_limbs) noexcept
+    template <division_output Mode>
+    static GINT_NOINLINE Int div_large(Int lhs, const Int & divisor, size_t div_limbs, Int * remainder = nullptr) noexcept
     {
-        constexpr div_large_mode mode = WantRemainder ? div_large_mode::remainder_only : div_large_mode::quotient_only;
-        return div_large_core<mode>(lhs, divisor, v_limbs, u_limbs, nullptr);
+        const size_t n = Int::used_limbs(lhs);
+        if (n != div_limbs || n < 2)
+            return div_large_core<Mode>(lhs, divisor, div_limbs, n, remainder);
+        return full_width<Mode>(lhs, divisor, remainder, n);
     }
 
-    static GINT_NOINLINE Int divmod_large_core(Int lhs, const Int & divisor, size_t v_limbs, size_t u_limbs, Int & remainder) noexcept
+    template <division_output Mode>
+    static GINT_NOINLINE Int full_width(Int lhs, const Int & divisor, Int * remainder = nullptr, size_t n = limbs) noexcept
     {
-        return div_large_core<div_large_mode::quotient_and_remainder>(lhs, divisor, v_limbs, u_limbs, &remainder);
+        const limb_type q = single_quotient<Mode != division_output::quotient>(lhs, divisor, n);
+        if (Mode == division_output::both)
+            *remainder = lhs;
+        return Mode == division_output::remainder ? lhs : Int(q);
     }
 
-    static Int div_large(Int lhs, const Int & divisor, size_t div_limbs) noexcept
-    {
-        const size_t dividend_limbs = Int::used_limbs(lhs);
-#if !GINT_DETAIL_X86_64_CLANG
-        if (dividend_limbs == div_limbs && div_limbs >= 2)
-            return div_large_single_limb_quotient(lhs, divisor, div_limbs);
-#endif
-        return div_or_rem_large_core<false>(lhs, divisor, div_limbs, dividend_limbs);
-    }
-
-    static GINT_FORCE_INLINE bool rem_sub_mul_limb(Int & lhs, const Int & divisor, size_t div_limbs, limb_type q) noexcept
-    {
-        unsigned __int128 carry = 0;
-        limb_type borrow = 0;
-        for (size_t i = 0; i < div_limbs; ++i)
-        {
-            unsigned __int128 p = static_cast<unsigned __int128>(divisor.storage_.words[i]) * q + carry;
-            carry = p >> 64;
-
-            unsigned __int128 subtrahend = static_cast<unsigned __int128>(static_cast<limb_type>(p)) + borrow;
-            limb_type next_borrow = static_cast<unsigned __int128>(lhs.storage_.words[i]) < subtrahend;
-            lhs.storage_.words[i] = static_cast<limb_type>(static_cast<unsigned __int128>(lhs.storage_.words[i]) - subtrahend);
-            borrow = next_borrow;
-        }
-        return carry != 0 || borrow != 0;
-    }
-
-    static bool rem_sub_mul_limb_full_width(Int & lhs, const Int & divisor, limb_type q) noexcept
-    {
-        return rem_sub_mul_limb(lhs, divisor, limbs, q);
-    }
-
-    static GINT_FORCE_INLINE void rem_add_divisor(Int & lhs, const Int & divisor, size_t div_limbs) noexcept
-    {
-        unsigned __int128 carry = 0;
-        for (size_t i = 0; i < div_limbs; ++i)
-        {
-            unsigned __int128 sum = static_cast<unsigned __int128>(lhs.storage_.words[i]) + divisor.storage_.words[i] + carry;
-            lhs.storage_.words[i] = static_cast<limb_type>(sum);
-            carry = sum >> 64;
-        }
-    }
-
-    static void rem_add_divisor_full_width(Int & lhs, const Int & divisor) noexcept { rem_add_divisor(lhs, divisor, limbs); }
-
-    static Int rem_large_single_limb_quotient(Int lhs, const Int & divisor, size_t div_limbs) noexcept
-    {
-        if (div_limbs < 2)
-            return lhs;
-
-        const limb_type q = estimate_single_limb_quotient(lhs, divisor, div_limbs);
-        if (div_limbs == limbs)
-        {
-            if (rem_sub_mul_limb_full_width(lhs, divisor, q))
-                rem_add_divisor_full_width(lhs, divisor);
-        }
-        else if (rem_sub_mul_limb(lhs, divisor, div_limbs, q))
-        {
-            rem_add_divisor(lhs, divisor, div_limbs);
-        }
-        return lhs;
-    }
-
-#if GINT_DETAIL_X86_64_GCC
-    // Keep wide remainder code out of callers to preserve inlining elsewhere.
-    GINT_NOINLINE
-#endif
-    static Int rem_large(Int lhs, const Int & divisor, size_t div_limbs) noexcept
-    {
-        const size_t dividend_limbs = Int::used_limbs(lhs);
-        if (dividend_limbs == div_limbs && div_limbs >= 2)
-            return rem_large_single_limb_quotient(lhs, divisor, div_limbs);
-        return div_or_rem_large_core<true>(lhs, divisor, div_limbs, dividend_limbs);
-    }
-
-    static GINT_FORCE_INLINE u128 sub_product(limb_type & word, u128 product) noexcept
-    {
-        const limb_type low = static_cast<limb_type>(product);
-        word = static_cast<limb_type>(u128(word) - product);
-        return (product >> 64) + (word > ~low);
-    }
-
-    // Full-width 256-bit divisors produce one quotient limb.
-    template <bool WantRemainder>
-    static GINT_FORCE_INLINE limb_type div_large_4_core(const Int & lhs, const Int & divisor, Int * remainder) noexcept
-    {
-        if (lhs.storage_.words[3] == 0)
-        {
-            if (WantRemainder)
-                *remainder = lhs;
-            return 0;
-        }
-
-        const int shift = __builtin_clzll(divisor.storage_.words[3]);
-        limb_type u0;
-        limb_type u1;
-        limb_type u2;
-        limb_type u3;
-        limb_type u4;
-        limb_type v0;
-        limb_type v1;
-        limb_type v2;
-        limb_type v3;
-
-        if (shift == 0)
-        {
-            u0 = lhs.storage_.words[0];
-            u1 = lhs.storage_.words[1];
-            u2 = lhs.storage_.words[2];
-            u3 = lhs.storage_.words[3];
-            u4 = 0;
-            v0 = divisor.storage_.words[0];
-            v1 = divisor.storage_.words[1];
-            v2 = divisor.storage_.words[2];
-            v3 = divisor.storage_.words[3];
-        }
-        else
-        {
-            const int inv_shift = 64 - shift;
-            u0 = lhs.storage_.words[0] << shift;
-            u1 = (lhs.storage_.words[1] << shift) | (lhs.storage_.words[0] >> inv_shift);
-            u2 = (lhs.storage_.words[2] << shift) | (lhs.storage_.words[1] >> inv_shift);
-            u3 = (lhs.storage_.words[3] << shift) | (lhs.storage_.words[2] >> inv_shift);
-            u4 = lhs.storage_.words[3] >> inv_shift;
-            v0 = divisor.storage_.words[0] << shift;
-            v1 = (divisor.storage_.words[1] << shift) | (divisor.storage_.words[0] >> inv_shift);
-            v2 = (divisor.storage_.words[2] << shift) | (divisor.storage_.words[1] >> inv_shift);
-            v3 = (divisor.storage_.words[3] << shift) | (divisor.storage_.words[2] >> inv_shift);
-        }
-
-        const u128 numerator = (static_cast<u128>(u4) << 64) | u3;
-        u128 qhat;
-        u128 rhat;
-        // One or zero normalization bits bound the estimate to three.
-        if (shift <= 1)
-        {
-            qhat = 0;
-            rhat = numerator;
-            const u128 twice = u128(v3) << 1;
-            if (rhat >= twice)
-            {
-                qhat = 2;
-                rhat -= twice;
-            }
-            if (rhat >= v3)
-            {
-                ++qhat;
-                rhat -= v3;
-            }
-        }
-        else
-        {
-            qhat = numerator / v3;
-            rhat = numerator - qhat * v3;
-        }
-
-        while (qhat == (static_cast<u128>(1) << 64) || qhat * v2 > ((rhat << 64) | u2))
-        {
-            --qhat;
-            rhat += v3;
-            if (rhat >= (static_cast<u128>(1) << 64))
-                break;
-        }
-
-        u128 borrow = sub_product(u0, qhat * v0);
-        borrow = sub_product(u1, qhat * v1 + borrow);
-        borrow = sub_product(u2, qhat * v2 + borrow);
-        borrow = sub_product(u3, qhat * v3 + borrow);
-
-        const bool add_back = u128(u4) < borrow;
-        if (add_back)
-            --qhat;
-        if (WantRemainder)
-        {
-            if (add_back)
-            {
-                u128 sum = u128(u0) + v0;
-                u0 = static_cast<limb_type>(sum);
-                sum = u128(u1) + v1 + (sum >> 64);
-                u1 = static_cast<limb_type>(sum);
-                sum = u128(u2) + v2 + (sum >> 64);
-                u2 = static_cast<limb_type>(sum);
-                sum = u128(u3) + v3 + (sum >> 64);
-                u3 = static_cast<limb_type>(sum);
-            }
-            // The corrected normalized remainder is strictly below divisor << shift < 2^256,
-            // so the fifth limb is zero and only u0..u3 contribute after unshifting.
-            if (shift == 0)
-            {
-                remainder->storage_.words[0] = u0;
-                remainder->storage_.words[1] = u1;
-                remainder->storage_.words[2] = u2;
-                remainder->storage_.words[3] = u3;
-            }
-            else
-            {
-                const int inv_shift = 64 - shift;
-                remainder->storage_.words[0] = (u0 >> shift) | (u1 << inv_shift);
-                remainder->storage_.words[1] = (u1 >> shift) | (u2 << inv_shift);
-                remainder->storage_.words[2] = (u2 >> shift) | (u3 << inv_shift);
-                remainder->storage_.words[3] = u3 >> shift;
-            }
-        }
-        return static_cast<limb_type>(qhat);
-    }
-
-    template <size_t L = limbs, bool WantRemainder = false>
-    static GINT_NOINLINE typename std::enable_if<(L == 4), Int>::type
-    div_large_4(Int lhs, const Int & divisor, Int * remainder = nullptr) noexcept
-    {
-        return Int(div_large_4_core<WantRemainder>(lhs, divisor, remainder));
-    }
-
-    static GINT_NOINLINE Int rem_large_4_impl(Int lhs, const Int & divisor) noexcept
-    {
-        Int result(typename Int::uninitialized_tag{});
-        div_large_4_core<true>(lhs, divisor, &result);
-        return result;
-    }
-
-    template <size_t L = limbs>
-    static typename std::enable_if<(L == 4), Int>::type rem_large_4(Int lhs, const Int & divisor) noexcept
-    {
-        return rem_large_4_impl(lhs, divisor);
-    }
-
-    // Stub for non-256-bit instantiations to keep dependent calls well-formed.
-    template <size_t L = limbs, bool WantRemainder = false>
-    static typename std::enable_if<(L != 4), Int>::type div_large_4(Int lhs, const Int & divisor, Int * = nullptr) noexcept
-    {
-        return div_large(lhs, divisor, 4);
-    }
-
-    template <size_t L = limbs>
-    static typename std::enable_if<(L != 4), Int>::type rem_large_4(const Int & lhs, const Int &) noexcept
-    {
-        return lhs;
-    }
-
-    template <size_t N>
-    static GINT_FORCE_INLINE void store_remainder(Int & remainder, const limb_type * normalized, int shift) noexcept
+    static GINT_FORCE_INLINE void store_remainder(Int & remainder, const limb_type * normalized, int shift, size_t n) noexcept
     {
         remainder = Int();
-        for (size_t i = 0; i < N; ++i)
+        for (size_t i = 0; i < n; ++i)
         {
-            const limb_type high = i + 1 < N ? normalized[i + 1] : 0;
-            remainder.storage_.words[i] = shift ? (normalized[i] >> shift) | (high << (64 - shift)) : normalized[i];
+            const limb_type high = i + 1 < n ? normalized[i + 1] : 0;
+            remainder.storage_.words[i] = Int::shift_right_pair_wide(normalized[i], high, shift);
         }
     }
 
-    template <bool HalfBase>
-    static GINT_FORCE_INLINE limb_type
-    div_step_2(limb_type & uj0, limb_type & uj1, limb_type & uj2, limb_type v0, limb_type v1, u128 inv128) noexcept
+    static GINT_FORCE_INLINE limb_type div_step_2(limb_type uj0, u128 & rem, limb_type v0, limb_type v1, limb_type inv) noexcept
     {
-        u128 numerator = (static_cast<u128>(uj2) << 64) | uj1;
-        // 1) Initial estimate via reciprocal multiply
-        u128 qhat = HalfBase ? (numerator >> 63) : detail::mulhi_u128_no_middle_wrap(numerator, inv128);
-        u128 qhat_v1 = HalfBase ? (qhat << 63) : qhat * v1;
-        // The reciprocal estimate cannot overshoot; correct only the
-        // possible one-step underestimate.
-        if ((numerator - qhat_v1) >= v1)
+        const limb_type uj1 = limb_type(rem);
+        const limb_type uj2 = limb_type(rem >> 64);
+        u128 r;
+        limb_type q = trial_digit(uj2, uj1, v1, inv, r);
+        const u128 tail = (r << 64) | uj0;
+        const u128 product = u128(q) * v0;
+        // A saturated trial digit can leave a 65-bit remainder. Its extra bit
+        // absorbs the borrow from subtracting the low product.
+        const bool negative = (r >> 64) == 0 && tail < product;
+        r = tail - product;
+        if (negative)
         {
-            ++qhat;
-            qhat_v1 += v1;
-        }
-        // Second test (Knuth): at most one adjust in practice for two-limb divisor
-        u128 rhat = numerator - qhat_v1;
-        if (qhat == (static_cast<u128>(1) << 64) || qhat * v0 > ((rhat << 64) | uj0))
-        {
-            --qhat;
-            rhat += v1;
-        }
-        // Reuse high-limb product
-        qhat_v1 = numerator - rhat;
-
-        unsigned __int128 borrow = 0;
-        {
-            unsigned __int128 p = qhat * v0 + borrow;
-            if (uj0 < static_cast<limb_type>(p))
+            const u128 divisor = (u128(v1) << 64) | v0;
+            --q;
+            r += divisor;
+            // If the add-back did not wrap, the residual is still negative.
+            if (r >= divisor)
             {
-                uj0 = static_cast<limb_type>(static_cast<unsigned __int128>(uj0) - p);
-                borrow = (p >> 64) + 1;
-            }
-            else
-            {
-                uj0 = static_cast<limb_type>(static_cast<unsigned __int128>(uj0) - p);
-                borrow = p >> 64;
+                --q;
+                r += divisor;
             }
         }
-        {
-            unsigned __int128 p = static_cast<unsigned __int128>(qhat_v1) + borrow;
-            if (uj1 < static_cast<limb_type>(p))
-            {
-                uj1 = static_cast<limb_type>(static_cast<unsigned __int128>(uj1) - p);
-                borrow = (p >> 64) + 1;
-            }
-            else
-            {
-                uj1 = static_cast<limb_type>(static_cast<unsigned __int128>(uj1) - p);
-                borrow = p >> 64;
-            }
-        }
-        if (static_cast<unsigned __int128>(uj2) < borrow)
-        {
-            unsigned __int128 carry2 = 0;
-            unsigned __int128 t0 = static_cast<unsigned __int128>(uj0) + v0 + carry2;
-            uj0 = static_cast<limb_type>(t0);
-            carry2 = t0 >> 64;
-            unsigned __int128 t1 = static_cast<unsigned __int128>(uj1) + v1 + carry2;
-            uj1 = static_cast<limb_type>(t1);
-            carry2 = t1 >> 64;
-            uj2 = static_cast<limb_type>(static_cast<unsigned __int128>(uj2) + carry2);
-            --qhat;
-        }
-        else
-        {
-            uj2 = static_cast<limb_type>(static_cast<unsigned __int128>(uj2) - borrow);
-        }
-        return static_cast<limb_type>(qhat);
+        rem = r;
+        return q;
     }
 
-    template <bool HalfBase>
-    static GINT_FORCE_INLINE void
-    div_steps_2(Int & quotient, std::array<limb_type, limbs + 1> & u, size_t n, limb_type v0, limb_type v1, u128 inv128) noexcept
+    template <division_output Mode = division_output::quotient, size_t L = limbs>
+    static GINT_FORCE_INLINE typename std::enable_if<(L >= 2), Int>::type
+    div_large_2(const Int & lhs, const Int & divisor, Int * remainder = nullptr) noexcept
     {
-        if (limbs >= 4 && n == 4)
-        {
-            quotient.storage_.words[2] = div_step_2<HalfBase>(u[2], u[3], u[4], v0, v1, inv128);
-            quotient.storage_.words[1] = div_step_2<HalfBase>(u[1], u[2], u[3], v0, v1, inv128);
-            quotient.storage_.words[0] = div_step_2<HalfBase>(u[0], u[1], u[2], v0, v1, inv128);
-        }
-        else
-        {
-            for (int j = static_cast<int>(n - 2); j >= 0; --j)
-                quotient.storage_.words[j] = div_step_2<HalfBase>(u[j], u[j + 1], u[j + 2], v0, v1, inv128);
-        }
-    }
-
-    // Optimized specialization: two-limb divisor (divisor_limbs == 2)
-    template <size_t L = limbs, bool WantRemainder = false>
-    static GINT_CLANG_NOINLINE typename std::enable_if<(L >= 2), Int>::type
-    div_large_2(Int lhs, const Int & divisor, Int * remainder = nullptr) noexcept
-    {
-        Int quotient;
-        const size_t n = Int::used_limbs(lhs);
-        if (n < 2)
-        {
-            if (WantRemainder)
-                *remainder = lhs;
-            return quotient;
-        }
-
-        std::array<limb_type, limbs + 1> u = {{}};
-
-        // Normalize divisor so that the top limb has its MSB set.
         const limb_type d0 = divisor.storage_.words[0];
         const limb_type d1 = divisor.storage_.words[1];
-        int shift = __builtin_clzll(d1);
+        const size_t n = Int::used_limbs(lhs);
+        if (n <= 2)
+        {
+            using Narrow = integer<128, unsigned>;
+            const auto qr = gint::divmod(Narrow(lhs), Narrow(divisor));
+            if (Mode == division_output::both)
+                *remainder = Int(qr.remainder);
+            return Mode == division_output::remainder ? Int(qr.remainder) : Int(qr.quotient);
+        }
 
-        u[n] = lshift_limbs_to(lhs.storage_.words, n, u.data(), shift);
+        Int quotient;
+        const int shift = __builtin_clzll(d1);
+        const limb_type v0 = d0 << shift;
+        const limb_type v1 = Int::shift_left_pair(d1, d0, shift);
+        const limb_type inv = inverse_limb(v1);
 
-        limb_type v0 = (d0 << shift);
-        limb_type v1 = (d1 << shift) | (shift ? static_cast<limb_type>(d0 >> (64 - shift)) : 0);
-        // A normalized high limb equal to half the limb base needs no reciprocal.
-        if (v1 == (limb_type(1) << 63))
-            div_steps_2<true>(quotient, u, n, v0, v1, 0);
-        else
-            div_steps_2<false>(quotient, u, n, v0, v1, ~u128(0) / v1);
-        if (WantRemainder)
-            store_remainder<2>(*remainder, u.data(), shift);
-        return quotient;
+        // Normalize one more digit at a time. The residual is a multiple
+        // of 2^shift, so the next carry fits in its zero low bits.
+        u128 rem = u128(lhs.storage_.words[n - 1]) << shift;
+        for (size_t j = n - 1; j-- > 0;)
+        {
+            const limb_type digit = lhs.storage_.words[j];
+            rem |= Int::shift_left_pair(0, digit, shift);
+            const limb_type q = div_step_2(digit << shift, rem, v0, v1, inv);
+            if (Mode != division_output::remainder)
+                quotient.storage_.words[j] = q;
+        }
+        if (Mode == division_output::both)
+            *remainder = Int(rem >> shift);
+        return Mode == division_output::remainder ? Int(rem >> shift) : quotient;
     }
 
     // Safe fallback for a direct test/internal call on a type that cannot have
     // a two-limb divisor. Normal operator dispatch never reaches this overload.
-    template <size_t L = limbs, bool WantRemainder = false>
-    static typename std::enable_if<(L < 2), Int>::type div_large_2(Int lhs, const Int & divisor, Int * = nullptr) noexcept
+    template <division_output Mode = division_output::quotient, size_t L = limbs>
+    static typename std::enable_if<(L < 2), Int>::type div_large_2(const Int & lhs, const Int & divisor, Int * = nullptr) noexcept
     {
         return lhs / divisor;
     }
 
-    // Optimized specialization: three-limb divisor (divisor_limbs == 3)
-    template <size_t L = limbs, bool WantRemainder = false>
-    static typename std::enable_if<(L >= 3), Int>::type div_large_3(Int lhs, const Int & divisor, Int * remainder = nullptr) noexcept
+    template <division_output Mode = division_output::quotient>
+    static GINT_NOINLINE Int div_large_3(const Int & lhs, const Int & divisor, Int * remainder = nullptr) noexcept
     {
-        Int quotient;
-        const size_t n = Int::used_limbs(lhs);
-        if (n < 3)
-        {
-            if (WantRemainder)
-                *remainder = lhs;
-            return quotient;
-        }
-
-        std::array<limb_type, limbs + 1> u = {{}};
-        std::array<limb_type, 3> v = {{}};
-
-        // Normalize divisor: ensure MSB of v[2] is set
-        int shift = __builtin_clzll(divisor.storage_.words[2]);
-        // GCC and Clang on x86 generate a shorter correction path when
-        // normalization keeps the shift test in the dividend loop.
-        u[n] = lshift_limbs_to<!GINT_ARCH_X86_64>(lhs.storage_.words, n, u.data(), shift);
-        lshift_limbs_to(divisor.storage_.words, 3, v.data(), shift);
-
-        for (int j = static_cast<int>(n - 3); j >= 0; --j)
-        {
-            unsigned __int128 numerator = (static_cast<unsigned __int128>(u[j + 3]) << 64) | u[j + 2];
-            u128 qhat;
-            u128 rhat;
-#if GINT_ARCH_X86_64
-            limb_type high = u[j + 3];
-            if (high < v[2])
-            {
-                qhat = detail::divrem_u128_u64(u[j + 2], v[2], high);
-                rhat = high;
-            }
-            else
-#endif
-            {
-                qhat = numerator / v[2];
-                rhat = numerator - qhat * v[2];
-            }
-
-            while (qhat == (static_cast<unsigned __int128>(1) << 64) || qhat * v[1] > ((rhat << 64) | u[j + 1]))
-            {
-                --qhat;
-                rhat += v[2];
-                if (rhat >= (static_cast<unsigned __int128>(1) << 64))
-                    break;
-            }
-
-            // Reuse high-limb product: qhat*v[2] = numerator - rhat
-            const unsigned __int128 qhat_v2 = numerator - rhat;
-
-            unsigned __int128 borrow = 0;
-            {
-                unsigned __int128 p = qhat * v[0] + borrow;
-                if (u[j + 0] < static_cast<limb_type>(p))
-                {
-                    u[j + 0] = static_cast<limb_type>(static_cast<unsigned __int128>(u[j + 0]) - p);
-                    borrow = (p >> 64) + 1;
-                }
-                else
-                {
-                    u[j + 0] = static_cast<limb_type>(static_cast<unsigned __int128>(u[j + 0]) - p);
-                    borrow = p >> 64;
-                }
-            }
-            {
-                unsigned __int128 p = qhat * v[1] + borrow;
-                if (u[j + 1] < static_cast<limb_type>(p))
-                {
-                    u[j + 1] = static_cast<limb_type>(static_cast<unsigned __int128>(u[j + 1]) - p);
-                    borrow = (p >> 64) + 1;
-                }
-                else
-                {
-                    u[j + 1] = static_cast<limb_type>(static_cast<unsigned __int128>(u[j + 1]) - p);
-                    borrow = p >> 64;
-                }
-            }
-            {
-                unsigned __int128 p = qhat_v2 + borrow;
-                if (u[j + 2] < static_cast<limb_type>(p))
-                {
-                    u[j + 2] = static_cast<limb_type>(static_cast<unsigned __int128>(u[j + 2]) - p);
-                    borrow = (p >> 64) + 1;
-                }
-                else
-                {
-                    u[j + 2] = static_cast<limb_type>(static_cast<unsigned __int128>(u[j + 2]) - p);
-                    borrow = p >> 64;
-                }
-            }
-
-            if (static_cast<unsigned __int128>(u[j + 3]) < borrow)
-            {
-                unsigned __int128 carry2 = 0;
-                for (size_t i = 0; i < 3; ++i)
-                {
-                    unsigned __int128 t2 = static_cast<unsigned __int128>(u[j + i]) + v[i] + carry2;
-                    u[j + i] = static_cast<limb_type>(t2);
-                    carry2 = t2 >> 64;
-                }
-                u[j + 3] = static_cast<limb_type>(static_cast<unsigned __int128>(u[j + 3]) + carry2);
-                --qhat;
-            }
-            else
-            {
-                u[j + 3] = static_cast<limb_type>(static_cast<unsigned __int128>(u[j + 3]) - borrow);
-            }
-            quotient.storage_.words[j] = static_cast<limb_type>(qhat);
-        }
-        if (WantRemainder)
-            store_remainder<3>(*remainder, u.data(), shift);
-        return quotient;
-    }
-
-    // Safe fallback for a direct test/internal call on a type that cannot have
-    // a three-limb divisor. Normal operator dispatch never reaches this overload.
-    template <size_t L = limbs, bool WantRemainder = false>
-    static typename std::enable_if<(L < 3), Int>::type div_large_3(Int lhs, const Int & divisor, Int * = nullptr) noexcept
-    {
-        return lhs / divisor;
-    }
-
-    static GINT_NOINLINE Int divmod_large_single_limb_quotient(Int lhs, const Int & divisor, size_t div_limbs, Int & remainder) noexcept
-    {
-        if (div_limbs < 2)
-        {
-            remainder = lhs;
-            return Int();
-        }
-
-        // For equal-length magnitudes with lhs > divisor, the estimate is exact or one too large.
-        limb_type q = estimate_single_limb_quotient(lhs, divisor, div_limbs);
-        if (div_limbs == limbs)
-        {
-            if (rem_sub_mul_limb_full_width(lhs, divisor, q))
-            {
-                --q;
-                rem_add_divisor_full_width(lhs, divisor);
-            }
-        }
-        else if (rem_sub_mul_limb(lhs, divisor, div_limbs, q))
-        {
-            --q;
-            rem_add_divisor(lhs, divisor, div_limbs);
-        }
-        // Limbs above div_limbs were zero on entry and remain untouched.
-        remainder = lhs;
-        return Int(q);
+        return div_large_core<Mode>(lhs, divisor, 3, Int::used_limbs(lhs), remainder);
     }
 
     static divmod_result<Int> divmod_signed_wide(const Int & dividend, const Int & divisor)
     {
+        const __int128 lhs = static_cast<__int128>(dividend);
+        const limb_type rhs = divisor.storage_.words[0];
+        if (rhs && Int::high_is(divisor.storage_, 0) && Int::high_is(dividend.storage_, limb_type(lhs >> 127), 2))
+        {
+            using Narrow = integer<128, Signed>;
+            const auto result = gint::divmod(Narrow(lhs), Narrow(rhs));
+            return {Int(result.quotient), Int(result.remainder)};
+        }
         const bool lhs_neg = dividend.storage_.words[limbs - 1] >> 63;
         const bool rhs_neg = divisor.storage_.words[limbs - 1] >> 63;
         const auto result = gint::divmod(magnitude(dividend, lhs_neg), magnitude(divisor, rhs_neg));
         return {restore_sign(result.quotient, lhs_neg != rhs_neg), restore_sign(result.remainder, lhs_neg)};
     }
+
+    static inline divmod_result<Int> large_pair(const Int & dividend, const Int & divisor)
+    {
+        quotient_limb estimate_q;
+        if (estimate(dividend, divisor, estimate_q))
+            return {Int(estimate_q), estimate_q ? estimated_remainder(dividend, divisor, estimate_q) : dividend};
+        // For a nonzero low word a power of two fits in a single limb.
+        // Leave that case to div_small, including after sign conversion.
+        if (!divisor.storage_.words[0])
+        {
+            Int mask;
+            const int shift = power_mask(divisor, mask);
+            if (shift >= 0)
+                return by_power(dividend, divisor, mask, shift);
+        }
+        if (Int::is_signed)
+            return divmod_signed_wide(dividend, divisor);
+        Int r;
+        const Int q = div_multi<division_output::both>(dividend, divisor, Int::used_limbs(divisor), &r);
+        return {q, r};
+    }
+
     static GINT_FORCE_INLINE divmod_result<Int> divmod(const Int & dividend, const Int & divisor)
     {
         if (Bits == 64)
         {
-            if (GINT_UNLIKELY(divisor.is_zero()))
+            GINT_DIVZERO_CHECK(divisor.is_zero());
+            using Word = typename std::conditional<Int::is_signed, signed_limb_type, limb_type>::type;
+            const Word a = static_cast<Word>(dividend.storage_.words[0]);
+            const Word b = static_cast<Word>(divisor.storage_.words[0]);
+            if (GINT_UNLIKELY(!b || (Int::is_signed && b == Word(-1))))
+                return b ? divmod_result<Int>{-dividend, Int()} : divmod_result<Int>{Int(), dividend};
+            return {Int(a / b), Int(a % b)};
+        }
+
+        // A zero-extended divisor can skip the wide estimate and normalization.
+        if (!Int::is_signed && Int::used_limbs(divisor) <= 1)
+        {
+            const limb_type d = divisor.storage_.words[0];
+            if (GINT_UNLIKELY(!d))
             {
                 GINT_DIVZERO_CHECK(true);
                 return {Int(), dividend};
             }
-            // Unsigned magnitudes keep INT64_MIN / -1 defined and let the compiler share the divide.
-            const limb_type lhs = dividend.storage_.words[0], rhs = divisor.storage_.words[0];
-            const bool neg_lhs = std::is_same<Signed, signed>::value && (lhs >> 63);
-            const bool neg_rhs = std::is_same<Signed, signed>::value && (rhs >> 63);
-            const limb_type a = neg_lhs ? -lhs : lhs, b = neg_rhs ? -rhs : rhs;
-            const limb_type q = a / b, r = a % b;
-            return {Int(neg_lhs != neg_rhs ? -q : q), Int(neg_lhs ? -r : r)};
-        }
-
-        if (std::is_same<Signed, signed>::value)
-            return divmod_signed_wide(dividend, divisor);
-
-        // Avoid the full divisor scan when the top word decides the result.
-        if ((limbs == 4 || GINT_DETAIL_X86_64_GCC) && dividend.storage_.words[limbs - 1] < divisor.storage_.words[limbs - 1])
-            return {Int(), dividend};
-
-        const size_t divisor_limbs = Int::used_limbs(divisor);
-        if (GINT_UNLIKELY(divisor_limbs == 0))
-        {
-            GINT_DIVZERO_CHECK(true);
-            return {Int(), dividend};
-        }
-
-        size_t different = limbs;
-        while (different != 0 && dividend.storage_.words[different - 1] == divisor.storage_.words[different - 1])
-            --different;
-        if (different == 0)
-            return {Int(1), Int()};
-        if (dividend.storage_.words[different - 1] < divisor.storage_.words[different - 1])
-            return {Int(), dividend};
-
-        // Reuse the fixed-width power-of-two path for 256 bits to limit dispatch expansion.
-        if (limbs == 4)
-        {
-            int shift;
-            if (is_power_of_two(divisor, shift))
-                return {dividend >> shift, dividend & (divisor - Int(1))};
-        }
-
-        divmod_result<Int> result;
-        if (divisor_limbs == 1)
-        {
-            result.remainder = Int(div_mod_small(dividend, divisor.storage_.words[0], result.quotient));
-            return result;
-        }
-
-        if (limbs != 4)
-        {
-            const limb_type top = divisor.storage_.words[divisor_limbs - 1];
-            if ((top & (top - 1)) == 0)
-            {
-                limb_type lower = 0;
-                for (size_t i = 0; i < divisor_limbs - 1; ++i)
-                    lower |= divisor.storage_.words[i];
-                if (lower == 0)
-                {
-                    const size_t shift = (divisor_limbs - 1) * 64 + __builtin_ctzll(top);
-                    return {Int::shift_right_value(dividend, static_cast<int>(shift)), dividend & (divisor - Int(1))};
-                }
-            }
-        }
-
-        if (divisor_limbs == 2)
-            result.quotient = div_large_2<limbs, true>(dividend, divisor, &result.remainder);
-        else if (divisor_limbs == 3)
-            result.quotient = div_large_3<limbs, true>(dividend, divisor, &result.remainder);
-        else if (limbs == 4)
-            result.quotient = div_large_4<limbs, true>(dividend, divisor, &result.remainder);
-        else
-        {
             const size_t dividend_limbs = Int::used_limbs(dividend);
-            if (dividend_limbs == divisor_limbs)
-                result.quotient = divmod_large_single_limb_quotient(dividend, divisor, divisor_limbs, result.remainder);
-            else
-                result.quotient = divmod_large_core(dividend, divisor, divisor_limbs, dividend_limbs, result.remainder);
+            if (!dividend_limbs)
+                return {Int(), Int()};
+            if (dividend_limbs == 1)
+            {
+                const limb_type a = dividend.storage_.words[0];
+                return {Int(a / d), Int(a % d)};
+            }
+            return small_pair(dividend, d);
         }
+        if (!Int::is_signed && dividend.storage_.words[limbs - 1] < divisor.storage_.words[limbs - 1])
+            return {Int(), dividend};
+        return large_pair(dividend, divisor);
+    }
+
+    // On x86 Clang, inlining keeps the known divisor range visible
+    // and drops the 32-bit reciprocal path for a full-width divisor.
+#if GINT_DETAIL_X86_64_CLANG
+    __attribute__((always_inline))
+#endif
+    static inline divmod_result<Int>
+    small_pair(const Int & dividend, limb_type d)
+    {
+        // At 256 bits GCC can write directly into the result. For wider
+        // quotients, avoid clearing all the words before div_small fills them.
+        if (Bits > 256)
+        {
+            Int q(typename Int::uninitialized_tag{});
+            const limb_type r = div_small<true>(dividend, d, &q);
+            return {q, Int(r)};
+        }
+        divmod_result<Int> result;
+        result.remainder.storage_.words[0] = div_small<true>(dividend, d, &result.quotient);
         return result;
     }
 };
@@ -5268,68 +3712,90 @@ struct division_ops<128, Signed>
     using u128 = unsigned __int128;
     using limb_type = typename Int::limb_type;
 
-    enum class div128_output
+    struct pair128
     {
-        quotient,
-        remainder,
-        both
+        u128 quotient;
+        u128 remainder;
     };
 
-    template <div128_output Output>
-    static GINT_FORCE_INLINE u128 select(u128 quotient, u128 remainder, u128 & remainder_out) noexcept
+    static GINT_FORCE_INLINE pair128 div_or_mod_128_two_limbs_kernel(u128 dividend, u128 divisor, limb_type high) noexcept
     {
-        if (Output == div128_output::both)
-            remainder_out = remainder;
-        return Output == div128_output::remainder ? remainder : quotient;
-    }
-
-    template <div128_output Output>
-    static GINT_FORCE_INLINE u128
-    div_or_mod_128_two_limbs_kernel(u128 dividend, u128 divisor, limb_type high, u128 & remainder_out) noexcept
-    {
-        limb_type lower;
-        // Rounding d up to (high + 1) * 2^64 costs less than one quotient unit:
-        // n * 2^64 / d^2 < 1 for d >= 2^96. The dispatcher guarantees d < 2^126.
-        if (!GINT_ARCH_X86_64 && (high >> 32))
-            lower = static_cast<limb_type>(dividend >> 64) / (high + 1);
+        // A truncated divisor gives an upper bound, at most one too
+        // high. Use 32 or 64 bits when their truncation error allows it.
+        limb_type q;
+        if (high >> 48)
+            q = uint32_t(dividend >> 96) / uint32_t(high >> 32);
+        else if ((high >> 32) || static_cast<limb_type>(divisor) <= high * high)
+            q = static_cast<limb_type>(dividend >> 64) / high;
         else
         {
-            if (dividend < divisor)
-                return select<Output>(0, dividend, remainder_out);
             const int shift = __builtin_clzll(high);
-            const limb_type normalized_high = static_cast<limb_type>((divisor << shift) >> 64);
-            // Truncating the normalized divisor overestimates the quotient by at most one.
-            const u128 half = dividend >> 1;
+            const limb_type normalized = static_cast<limb_type>((divisor << shift) >> 64);
+            const u128 scaled = dividend >> 1;
 #if GINT_ARCH_X86_64
-            // The high word of half is smaller than normalized_high, so divq cannot overflow.
-            limb_type hi = static_cast<limb_type>(half >> 64);
-            const limb_type estimate = detail::divrem_u128_u64(static_cast<limb_type>(half), normalized_high, hi) >> (63 - shift);
+            limb_type upper = static_cast<limb_type>(scaled >> 64);
+            q = detail::divrem_u128_u64(static_cast<limb_type>(scaled), normalized, upper) >> (63 - shift);
 #else
-            const limb_type estimate = static_cast<limb_type>(half / normalized_high) >> (63 - shift);
+            q = static_cast<limb_type>(scaled / normalized) >> (63 - shift);
 #endif
-            lower = estimate - 1;
         }
-        const u128 remainder = dividend - lower * divisor;
-        const bool adjust = remainder >= divisor;
-        return select<Output>(lower + adjust, adjust ? remainder - divisor : remainder, remainder_out);
+        const u128 r = dividend - q * divisor;
+        // The caller has ruled out divisors >= 2^127. A negative
+        // residual wraps into the upper half of the unsigned range.
+        const bool over = (r >> 127) != 0;
+        return {q - over, over ? r + divisor : r};
     }
 
-    template <div128_output Output>
-    static GINT_FORCE_INLINE u128 div128_native(u128 dividend, u128 divisor, u128 & remainder) noexcept
+    static GINT_FORCE_INLINE pair128 div128_reciprocal(u128 dividend, limb_type divisor) noexcept
     {
-        if (Output == div128_output::remainder)
-            return dividend % divisor;
+        u128 r;
+        const u128 q = divide_reciprocal<u128>(dividend, divisor, ~u128(0) / divisor, r);
+        return {q, r};
+    }
+
+    template <division_output Output>
+    static GINT_FORCE_INLINE pair128 div128_native(u128 dividend, u128 divisor) noexcept
+    {
+        if ((Output != division_output::remainder || divisor > UINT32_MAX) && __builtin_constant_p(divisor) && divisor > UINT16_MAX
+            && divisor <= UINT64_MAX && (divisor & (divisor - 1)))
+            return div128_reciprocal(dividend, limb_type(divisor));
+        if (Output == division_output::remainder)
+            return {0, dividend % divisor};
         u128 quotient = dividend / divisor;
-        if (Output == div128_output::both)
+        if (Output == division_output::both)
         {
-#if GINT_DETAIL_AARCH64_GCC
+#if GINT_DETAIL_AARCH64_GCC && !GINT_DETAIL_CLANG_FRONTEND
             // GCC can turn the multiply-back into a second wide runtime division.
             if (!__builtin_constant_p(divisor))
                 __asm__("" : "+r"(quotient));
 #endif
-            remainder = dividend - quotient * divisor;
+            return {quotient, dividend - quotient * divisor};
         }
-        return quotient;
+        return {quotient, 0};
+    }
+
+    static GINT_FORCE_INLINE pair128 div128_by_limb(u128 dividend, limb_type divisor) noexcept
+    {
+        // Compute both outputs so adjacent / and % can share one division.
+        if (divisor > UINT32_MAX)
+            return div128_native<division_output::both>(dividend, divisor);
+        // B = 2^64 = h * divisor + radix, with 1 <= radix <= divisor.
+        // Fold the high word, then its carry. Both radix^2 and
+        // radix^2 + radix fit in one word even if the divisor divides B.
+        const limb_type h = ~limb_type(0) / divisor;
+        const limb_type radix = -h * divisor;
+        const limb_type lo = limb_type(dividend), hi = limb_type(dividend >> 64);
+        const u128 p = u128(hi) * radix + lo;
+        const limb_type middle = limb_type(p >> 64);
+        const limb_type x = middle * radix + limb_type(p);
+        const limb_type carry = x < limb_type(p);
+        const limb_type folded = x + (carry ? radix : 0);
+        const limb_type estimate = limb_type((u128(folded) * h) >> 64);
+        const limb_type r = folded - estimate * divisor;
+        const bool step = r >= divisor;
+        // (middle + carry) * h can exceed one word for powers of two.
+        const u128 q = u128(hi) * h + u128(middle + carry) * h + estimate;
+        return {q + step, r - (step ? divisor : 0)};
     }
 
     static GINT_FORCE_INLINE u128 div128_constant_remainder(u128 dividend, u128 divisor) noexcept
@@ -5348,84 +3814,37 @@ struct division_ops<128, Signed>
         return dividend % divisor;
     }
 
-    template <div128_output Output>
-    static GINT_FORCE_INLINE u128 div128_signed_power_of_two_constant(u128 lhs, u128 rhs, u128 & remainder) noexcept
+    template <bool SignedDividend>
+    static GINT_FORCE_INLINE pair128 div128_power_of_two(u128 lhs, u128 mask, limb_type low, limb_type high, bool rhs_negative) noexcept
     {
-        // Use the signed expression so the compiler can select the bias and
-        // shift directly. Handle -1 in the unsigned domain to wrap the minimum.
-        using s128 = __int128;
-        if (rhs == u128(-1))
-            return select<Output>(-lhs, 0, remainder);
-        if (Output == div128_output::remainder)
-            return u128(s128(lhs) % s128(rhs));
-        const u128 quotient = u128(s128(lhs) / s128(rhs));
-        if (Output == div128_output::both)
-            remainder = lhs - quotient * rhs;
-        return quotient;
-    }
-
-    template <div128_output Output>
-    static GINT_NOINLINE u128 div_or_mod_128_by_two_limbs(u128 dividend, u128 divisor, limb_type high) noexcept
-    {
-        u128 unused = 0;
-        return div_or_mod_128_two_limbs_kernel<Output>(dividend, divisor, high, unused);
-    }
-
-    static GINT_FORCE_INLINE bool div128_try_subtract(u128 & dividend, u128 divisor) noexcept
-    {
-#if GINT_DETAIL_HAS_BUILTIN(__builtin_sub_overflow) || (!GINT_DETAIL_CLANG_FRONTEND && __GNUC__ >= 5)
-        // Reuse the borrow from the subtraction for both outputs.
-        u128 reduced;
-        const bool fits = !__builtin_sub_overflow(dividend, divisor, &reduced);
-        dividend = fits ? reduced : dividend;
-#else
-        const bool fits = dividend >= divisor;
-        if (fits)
-            dividend -= divisor;
-#endif
-        return fits;
-    }
-
-    template <div128_output Output, bool SignedDividend>
-    static GINT_FORCE_INLINE u128
-    div128_power_of_two(u128 lhs, u128 mask, limb_type low, limb_type high, bool rhs_negative, u128 & remainder) noexcept
-    {
-        if (Output != div128_output::quotient)
-        {
-            const u128 tail = lhs & mask;
-            remainder = SignedDividend && static_cast<__int128>(lhs) < 0 && tail != 0 ? tail - mask - 1 : tail;
-        }
-        if (Output == div128_output::remainder)
-            return remainder;
         // Exactly one limb contains the set bit.
         const int shift = __builtin_ctzll(low | high) + (low == 0 ? 64 : 0);
         // Bias a negative dividend before shifting toward zero.
         const u128 bias = SignedDividend ? u128(static_cast<__int128>(lhs) >> 127) & mask : 0;
+        // The low bits of the biased value give the signed remainder
+        // after undoing the same bias, including for exact multiples.
         const u128 biased = lhs + bias;
         const u128 quotient = SignedDividend ? u128(static_cast<__int128>(biased) >> shift) : biased >> shift;
-        return rhs_negative ? -quotient : quotient;
+        return {rhs_negative ? -quotient : quotient, (biased & mask) - bias};
     }
 
-    template <div128_output Output, bool SignedDividend, bool SignedDivisor, bool SmallDivisor = false>
-    static GINT_FORCE_INLINE u128 div_or_mod_128_dispatch(u128 lhs_bits, u128 rhs_bits, u128 & remainder)
+    template <division_output Output, bool SignedDividend, bool SignedDivisor, bool SmallDivisor = false>
+    static GINT_FORCE_INLINE pair128 div_or_mod_128_dispatch(u128 lhs_bits, u128 rhs_bits)
     {
-        constexpr bool WantRemainder = Output == div128_output::remainder;
-        constexpr bool WantBoth = Output == div128_output::both;
+        constexpr bool WantRemainder = Output == division_output::remainder;
+        constexpr bool WantBoth = Output == division_output::both;
         const limb_type rhs_low = static_cast<limb_type>(rhs_bits);
         const limb_type rhs_high = static_cast<limb_type>(rhs_bits >> 64);
         const limb_type lhs_high = static_cast<limb_type>(lhs_bits >> 64);
-        // A const initializer can fold __builtin_constant_p before inlining.
-        bool known_divisor = __builtin_constant_p(rhs_low) && __builtin_constant_p(rhs_high);
-        if (!SignedDividend && !SignedDivisor && !known_divisor && GINT_LIKELY((rhs_low & (rhs_low - 1)) != 0 && rhs_high == 0))
-            return div128_native<Output>(lhs_bits, rhs_low, remainder);
-
+        // On GCC 8, a const initializer can fold this test before inlining.
+        bool known_divisor = WantBoth ? __builtin_constant_p(rhs_bits) : __builtin_constant_p(rhs_low) && __builtin_constant_p(rhs_high);
         if (GINT_UNLIKELY((SmallDivisor ? rhs_low : rhs_low | rhs_high) == 0))
         {
             if (WantRemainder)
                 GINT_MODZERO_CHECK(true);
             else
                 GINT_DIVZERO_CHECK(true);
-            return select<Output>(0, lhs_bits, remainder);
+            return {0, lhs_bits};
         }
 
         const bool rhs_neg = SignedDivisor && (rhs_high >> 63);
@@ -5437,21 +3856,34 @@ struct division_ops<128, Signed>
         const u128 mask = (u128(mask_high) << 64) | mask_low;
         const bool power_of_two = ((low & mask_low) | (high & mask_high)) == 0;
 
+        // On x86 GCC, restoring the sign once after the shift keeps
+        // the signed quotient in registers across divisor classes.
+        constexpr bool shift_magnitude = GINT_DETAIL_X86_64_GCC && SignedDividend && !SmallDivisor && Output == division_output::quotient;
+        if (!shift_magnitude && !known_divisor && power_of_two)
+            return div128_power_of_two<SignedDividend>(lhs_bits, mask, low, high, rhs_neg);
         if (known_divisor)
         {
             // Test the narrow dividend directly so GCC can fold a zero-extended
             // load before it needs to reason about the combined 128-bit value.
-            if (high != 0 && lhs_high == 0)
-                return select<Output>(0, lhs_bits, remainder);
+            if (high != 0 && !power_of_two && lhs_high == 0)
+                return {0, lhs_bits};
             if (!SignedDividend && !SignedDivisor)
             {
-                return WantRemainder ? div128_constant_remainder(lhs_bits, rhs_bits) : div128_native<Output>(lhs_bits, rhs_bits, remainder);
+                if (WantRemainder)
+                    return {0, div128_constant_remainder(lhs_bits, rhs_bits)};
+                return div128_native<Output>(lhs_bits, rhs_bits);
             }
             if (power_of_two)
             {
-                if (SignedDividend && (SignedDivisor || (high >> 63) == 0))
-                    return div128_signed_power_of_two_constant<Output>(lhs_bits, rhs_bits, remainder);
-                return div128_power_of_two<Output, SignedDividend>(lhs_bits, mask, low, high, rhs_neg, remainder);
+                // A one-word power of two is at most 2^63. Its signed
+                // remainder fits in a word even when the dividend does not.
+                if (SignedDividend && WantRemainder && !high)
+                {
+                    const limb_type bias = limb_type(int64_t(lhs_high) >> 63) & mask_low;
+                    const limb_type tail = (limb_type(lhs_bits) + bias) & mask_low;
+                    return {0, u128(int64_t(tail - bias))};
+                }
+                return div128_power_of_two<SignedDividend>(lhs_bits, mask, low, high, rhs_neg);
             }
             if (WantRemainder && SignedDividend && high == 0 && low <= (limb_type(1) << 63))
             {
@@ -5463,56 +3895,42 @@ struct division_ops<128, Signed>
                     const int64_t residue = static_cast<int64_t>(div128_constant_remainder(lhs_bits, low));
                     const int64_t offset = static_cast<int64_t>((~u128(0) % low + 1) % low);
                     const int64_t tail = residue - offset;
-                    return u128(negative ? (tail > 0 ? tail - int64_t(low) : tail) : residue);
+                    return {0, u128(negative ? (tail > 0 ? tail - int64_t(low) : tail) : residue)};
                 }
                 const u128 magnitude = negative ? -lhs_bits : lhs_bits;
                 const limb_type tail = static_cast<limb_type>(div128_constant_remainder(magnitude, low));
-                return u128(static_cast<int64_t>(negative ? -tail : tail));
+                return {0, u128(static_cast<int64_t>(negative ? -tail : tail))};
             }
         }
-        else if (power_of_two)
-            return div128_power_of_two<Output, SignedDividend>(lhs_bits, mask, low, high, rhs_neg, remainder);
-
         // Unsigned negation also gives the magnitude of the signed minimum without overflow.
         const bool lhs_neg = SignedDividend && (lhs_high >> 63);
         const u128 dividend = lhs_neg ? -lhs_bits : lhs_bits;
-        u128 result;
-        if (known_divisor)
-            result = div128_native<Output>(dividend, divisor, remainder);
-        else if (high == 0)
-            result = div128_native<Output>(dividend, low, remainder);
-        else if (lhs_high == 0)
-            return select<Output>(0, lhs_bits, remainder);
-        // A signed dividend cannot fit twice any non-power-of-two divisor in this band.
-        else if (SignedDividend ? (high >> 62) != 0 : (high >> 63) != 0)
+        pair128 result;
+        if (shift_magnitude && !known_divisor && power_of_two)
+            result = div128_power_of_two<false>(dividend, mask, low, high, false);
+        // For a runtime one-word divisor let GCC combine adjacent / and %.
+        // Keep the reduction below when the upper half is known to be zero.
+        else if (known_divisor || (GINT_DETAIL_X86_64_GCC && !__builtin_constant_p(low >> 32) && !high))
+            result = div128_native<Output>(dividend, divisor);
+        else if (!high)
+            result = div128_by_limb(dividend, low);
+        else if (high > limb_type(dividend >> 65))
         {
             const bool fits = dividend >= divisor;
-            result = select<Output>(fits, fits ? dividend - divisor : dividend, remainder);
+            result = {fits, fits ? dividend - divisor : dividend};
         }
-        else if (high >> 62)
-        {
-            u128 tail = dividend;
-            const bool twice = div128_try_subtract(tail, divisor << 1);
-            const bool once = div128_try_subtract(tail, divisor);
-            result = select<Output>(2 * unsigned(twice) + unsigned(once), tail, remainder);
-        }
-        else if (WantBoth)
-            result = div_or_mod_128_two_limbs_kernel<Output>(dividend, divisor, high, remainder);
         else
-            result = div_or_mod_128_by_two_limbs<Output>(dividend, divisor, high);
+            result = div_or_mod_128_two_limbs_kernel(dividend, divisor, high);
 
-        if (WantBoth && lhs_neg)
-            remainder = -remainder;
-        const bool negative = WantRemainder ? lhs_neg : lhs_neg != rhs_neg;
-        return negative ? -result : result;
+        return {lhs_neg != rhs_neg ? -result.quotient : result.quotient, lhs_neg ? -result.remainder : result.remainder};
     }
 
     template <bool WantRemainder, bool SignedDividend, bool SignedDivisor, bool SmallDivisor = false>
     static GINT_FORCE_INLINE Int dispatch_scalar(u128 lhs, u128 rhs)
     {
-        u128 unused = 0;
-        constexpr auto output = WantRemainder ? div128_output::remainder : div128_output::quotient;
-        return Int(div_or_mod_128_dispatch<output, SignedDividend, SignedDivisor, SmallDivisor>(lhs, rhs, unused));
+        constexpr auto output = WantRemainder ? division_output::remainder : division_output::quotient;
+        const auto pair = div_or_mod_128_dispatch<output, SignedDividend, SignedDivisor, SmallDivisor>(lhs, rhs);
+        return Int(WantRemainder ? pair.remainder : pair.quotient);
     }
 
     template <bool WantRemainder, typename T>
@@ -5523,35 +3941,28 @@ struct division_ops<128, Signed>
         const u128 divisor = static_cast<u128>(rhs);
         if (SmallDivisor && !Int::is_signed && SignedScalar && static_cast<__int128>(divisor) < 0)
             return dispatch_scalar<WantRemainder, false, false>(lhs.storage_.value_, divisor);
-        return dispatch_scalar < WantRemainder, Int::is_signed, Int::is_signed && SignedScalar,
-               SmallDivisor > (lhs.storage_.value_, divisor);
+        constexpr bool SignedDivisor = Int::is_signed && SignedScalar;
+        return dispatch_scalar<WantRemainder, Int::is_signed, SignedDivisor, SmallDivisor>(lhs.storage_.value_, divisor);
     }
 
-    template <typename T>
-    static GINT_FORCE_INLINE Int divide(const Int & lhs, T rhs)
+    template <bool Remainder>
+    static GINT_FORCE_INLINE Int div_or_mod(const Int & lhs, const Int & rhs)
     {
-        return scalar_rhs<false>(lhs, rhs);
-    }
-
-    template <typename T>
-    static GINT_FORCE_INLINE Int remainder(const Int & lhs, T rhs)
-    {
-        return scalar_rhs<true>(lhs, rhs);
+        return dispatch_scalar<Remainder, Int::is_signed, Int::is_signed>(lhs.storage_.value_, rhs.storage_.value_);
     }
 
     template <bool WantRemainder, typename T>
     static GINT_FORCE_INLINE Int reverse_scalar(T lhs, const Int & rhs)
     {
-        return dispatch_scalar < WantRemainder, Int::is_signed && detail::is_signed<T>::value,
-               Int::is_signed > (static_cast<u128>(lhs), rhs.storage_.value_);
+        constexpr bool SignedDividend = Int::is_signed && detail::is_signed<T>::value;
+        return dispatch_scalar<WantRemainder, SignedDividend, Int::is_signed>(static_cast<u128>(lhs), rhs.storage_.value_);
     }
 
     static GINT_FORCE_INLINE divmod_result<Int> divmod(const Int & lhs, const Int & rhs)
     {
-        u128 remainder = 0;
-        const u128 quotient = div_or_mod_128_dispatch<div128_output::both, Int::is_signed, Int::is_signed>(
-            lhs.storage_.value_, rhs.storage_.value_, remainder);
-        return {Int(quotient), Int(remainder)};
+        const auto pair
+            = div_or_mod_128_dispatch<division_output::both, Int::is_signed, Int::is_signed>(lhs.storage_.value_, rhs.storage_.value_);
+        return {Int(pair.quotient), Int(pair.remainder)};
     }
 
     template <limb_type Divisor>
@@ -5565,17 +3976,9 @@ struct division_ops<128, Signed>
 };
 } // namespace detail
 
-/// Quotient and remainder produced by a single public division operation.
-template <typename Integer>
-struct divmod_result
-{
-    Integer quotient;
-    Integer remainder;
-};
-
 /// Compute quotient and remainder while sharing the expensive quotient work.
 template <size_t Bits, typename Signed>
-inline divmod_result<integer<Bits, Signed>> divmod(const integer<Bits, Signed> & dividend, const integer<Bits, Signed> & divisor)
+GINT_FORCE_INLINE divmod_result<integer<Bits, Signed>> divmod(const integer<Bits, Signed> & dividend, const integer<Bits, Signed> & divisor)
 {
     return detail::division_ops<Bits, Signed>::divmod(dividend, divisor);
 }
@@ -5612,22 +4015,21 @@ struct integer_test_access
 
     static int highest_bit(const Int & value) noexcept { return value.highest_bit(); }
 
-    static bool is_min_value(const Int & value) noexcept { return Int::is_min_value(value); }
-
-    static Int div_unsigned_path(const Int & lhs, const Int & rhs, bool negative)
+    static Int div_large(Int lhs, const Int & rhs, size_t div_limbs) noexcept
     {
-        return Division::div_unsigned_path(lhs, rhs, negative);
+        return Division::template div_large<division_output::quotient>(lhs, rhs, div_limbs);
     }
 
-    static Int div_large(Int lhs, const Int & rhs, size_t div_limbs) noexcept { return Division::div_large(lhs, rhs, div_limbs); }
-
-    static Int rem_large(Int lhs, const Int & rhs, size_t div_limbs) noexcept { return Division::rem_large(lhs, rhs, div_limbs); }
+    static Int rem_large(Int lhs, const Int & rhs, size_t div_limbs) noexcept
+    {
+        return Division::template div_large<division_output::remainder>(lhs, rhs, div_limbs);
+    }
 
     static Int div_large_2(Int lhs, const Int & rhs) noexcept { return Division::div_large_2(lhs, rhs); }
 
     static Int div_large_3(Int lhs, const Int & rhs) noexcept { return Division::div_large_3(lhs, rhs); }
 
-    static Int div_large_4(Int lhs, const Int & rhs) noexcept { return Division::div_large_4(lhs, rhs); }
+    static Int div_large_4(Int lhs, const Int & rhs) noexcept { return Division::template full_width<division_output::quotient>(lhs, rhs); }
 
     template <typename T>
     static int compare_with_float_abs(const Int & lhs_abs, T rhs_abs) noexcept
@@ -5749,13 +4151,36 @@ struct hash<gint::integer<Bits, Signed>>
     size_t operator()(const gint::integer<Bits, Signed> & value) const noexcept
     {
         using Int = gint::integer<Bits, Signed>;
-        size_t seed = 0;
-        for (size_t i = 0; i < Int::limbs; ++i)
+        if (Bits == 64)
+            return value.storage_.limb(0);
+        using u128 = unsigned __int128;
+        constexpr uint64_t scale = UINT64_C(0x9e3779b97f4a7c55);
+
+        // Vary the shift and odd multiplier by position so that
+        // repeated or permuted words do not cancel systematically.
+        uint64_t seed = value.storage_.limb(0);
+        constexpr size_t count = Bits == 128 ? Int::limbs : Int::limbs - 1;
+        for (size_t i = 1; i < count; ++i)
         {
-            const size_t h = std::hash<typename Int::limb_type>()(value.storage_.limb(i));
-            seed ^= h + static_cast<size_t>(0x9e3779b97f4a7c15ULL) + (seed << 6) + (seed >> 2);
+            const uint64_t word = value.storage_.limb(i);
+            const unsigned shift = 16 + unsigned(i);
+            const uint64_t mul = ((UINT64_C(0x243f6a88) + i * scale) & INT32_MAX) | 1;
+            seed ^= (word ^ (word >> shift)) * mul;
         }
-        return seed;
+
+        // Rotate before folding so aligned keys can change the low bucket bits.
+        const auto fold = [](u128 product, unsigned shift) -> uint64_t
+        {
+            const uint64_t low = uint64_t(product);
+            return ((low >> shift) | (low << (64 - shift))) ^ uint64_t(product >> 64);
+        };
+        const uint64_t mixed = fold(u128(seed) * scale, 19);
+        if (Bits == 128)
+            return mixed;
+
+        // On longer inputs the top word can be folded independently.
+        const uint64_t top = value.storage_.limb(Int::limbs - 1);
+        return mixed ^ fold(u128(top) * UINT64_C(0x031c7d0cc4e32cb3), 37);
     }
 };
 } // namespace std
@@ -5782,15 +4207,58 @@ inline namespace GINT_DETAIL_CONFIG_NAMESPACE
 //=== String and stream definitions =========================================
 namespace detail
 {
+inline void write_decimal_pair(char * pos, unsigned pair) noexcept
+{
+    static constexpr char pairs[] = "00010203040506070809101112131415161718192021222324"
+                                    "25262728293031323334353637383940414243444546474849"
+                                    "50515253545556575859606162636465666768697071727374"
+                                    "75767778798081828384858687888990919293949596979899";
+    pos[0] = pairs[2 * pair];
+    pos[1] = pairs[2 * pair + 1];
+}
+
 template <unsigned Width>
 GINT_FORCE_INLINE char * write_decimal_chunk(char * end, uint64_t value) noexcept
 {
     char * pos = end;
-    do
+    while (Width ? end - pos + 3 < Width : value >= 1000)
     {
-        *--pos = static_cast<char>('0' + (value % 10));
-        value /= 10;
-    } while (Width == 0 ? value != 0 : pos != end - Width);
+        const unsigned block = static_cast<unsigned>(value % 10000);
+        value /= 10000;
+        pos -= 4;
+        write_decimal_pair(pos, block / 100);
+        write_decimal_pair(pos + 2, block % 100);
+    }
+    if (Width || value >= 10)
+    {
+        pos -= 2;
+        write_decimal_pair(pos, static_cast<unsigned>(value % 100));
+        value /= 100;
+    }
+    if (Width || value || pos == end)
+        *--pos = static_cast<char>('0' + value);
+    return pos;
+}
+
+template <size_t Bits, typename Signed>
+inline char * write_decimal(char * end, const integer<Bits, Signed> & v) noexcept
+{
+    using Int = integer<Bits, unsigned>;
+    using Division = detail::division_ops<Bits, unsigned>;
+    const bool neg = std::is_same<Signed, signed>::value && v < 0;
+    Int tmp(v);
+    if (neg)
+        tmp = -tmp;
+    constexpr uint64_t base = UINT64_C(10000000000000000000);
+    char * pos = end;
+    while (tmp > UINT64_MAX)
+    {
+        const uint64_t rem = Division::template div_mod_small_constant<base>(tmp, tmp);
+        pos = detail::write_decimal_chunk<19>(pos, rem);
+    }
+    pos = detail::write_decimal_chunk<0>(pos, static_cast<uint64_t>(tmp));
+    if (neg)
+        *--pos = '-';
     return pos;
 }
 } // namespace detail
@@ -5798,71 +4266,23 @@ GINT_FORCE_INLINE char * write_decimal_chunk(char * end, uint64_t value) noexcep
 template <size_t Bits, typename Signed>
 inline std::string to_string(const integer<Bits, Signed> & v)
 {
-    using Int = integer<Bits, unsigned>;
-    using Division = detail::division_ops<Bits, unsigned>;
-    const bool neg = std::is_same<Signed, signed>::value && (v.storage_.limb(Int::limbs - 1) >> 63);
-    Int tmp(v);
-    if (neg)
-        tmp = -tmp;
-    if (!tmp)
-        return "0";
-
-    const typename Int::limb_type base = 10000000000000000000ULL; // 1e19
-    const unsigned chunk_digits = 19;
-
-    constexpr size_t max_chunks = (Bits + 62) / 63; // 10^19 exceeds 2^63.
-    std::array<typename Int::limb_type, max_chunks> chunks = {{}};
-    size_t chunk_count = 0;
-    while (tmp)
-    {
-        Int q;
-        const typename Int::limb_type rem = Division::template div_mod_small_constant<base>(tmp, q);
-        chunks[chunk_count++] = rem;
-        tmp = q;
-    }
-
-    // Write least significant chunks first into the tail of the final buffer.
-    char digits[max_chunks * chunk_digits + 1];
-    char * const end = digits + sizeof(digits);
-    char * pos = end;
-    for (size_t i = 0; i + 1 < chunk_count; ++i)
-        pos = detail::write_decimal_chunk<chunk_digits>(pos, chunks[i]);
-    pos = detail::write_decimal_chunk<0>(pos, chunks[chunk_count - 1]);
-    if (neg)
-        *--pos = '-';
-    return std::string(pos, static_cast<size_t>(end - pos));
+    char buffer[Bits / 3 + 2];
+    char * const end = buffer + sizeof(buffer);
+    return std::string(detail::write_decimal(end, v), end);
 }
 
 namespace detail
 {
 inline unsigned string_digit_value(char c) noexcept
 {
-    const unsigned value = static_cast<unsigned>(static_cast<unsigned char>(c));
-    const unsigned decimal = value - static_cast<unsigned>('0');
-    if (decimal <= 9u)
-        return decimal;
-    const unsigned alpha = (value | 0x20u) - static_cast<unsigned>('a');
-    return alpha < 26u ? alpha + 10u : 36u;
-}
-
-inline unsigned hexadecimal_digit_value(unsigned value) noexcept
-{
-    // Full byte-domain table keeps validation and decoding to one load and one
-    // range check. Constant initialization emits read-only data with no guard.
-    static const unsigned char digits[256] = {
-        0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff,
-        0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff,
-        0xff, 0xff, 0xff, 0xff, 0,    1,    2,    3,    4,    5,    6,    7,    8,    9,    0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 10,
-        11,   12,   13,   14,   15,   0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff,
-        0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 10,   11,   12,   13,   14,   15,   0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff,
-        0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff,
-        0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff,
-        0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff,
-        0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff,
-        0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff,
-        0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff,
-        0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff};
-    return digits[value];
+    // Zero marks invalid input. Valid ASCII entries store digit + 1,
+    // so subtracting 1u maps every other byte outside the range 0..35.
+    static constexpr unsigned char digits[256]
+        = {0, 0, 0, 0,  0,  0,  0,  0,  0,  0,  0,  0,  0,  0,  0,  0,  0,  0,  0,  0,  0,  0,  0,  0,  0,  0,  0,  0,  0,  0, 0,
+           0, 0, 0, 0,  0,  0,  0,  0,  0,  0,  0,  0,  0,  0,  0,  0,  0,  1,  2,  3,  4,  5,  6,  7,  8,  9,  10, 0,  0,  0, 0,
+           0, 0, 0, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31, 32, 33, 34, 35, 36, 0, 0,
+           0, 0, 0, 0,  11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31, 32, 33, 34, 35, 36};
+    return digits[static_cast<unsigned char>(c)] - 1u;
 }
 
 inline void detect_parse_base(const char * end, const char *& pos, unsigned & base)
@@ -5870,44 +4290,31 @@ inline void detect_parse_base(const char * end, const char *& pos, unsigned & ba
     if (base != 0 && (base < 2 || base > 36))
         GINT_THROW(std::invalid_argument("gint::from_string invalid base"));
 
-    if (base == 0)
+    const bool leading_zero = end - pos >= 2 && pos[0] == '0';
+    const char prefix = leading_zero ? pos[1] : 0;
+    if ((prefix == 'x' || prefix == 'X') && (base == 0 || base == 16))
     {
-        if (end - pos >= 2 && pos[0] == '0' && (pos[1] == 'x' || pos[1] == 'X'))
-        {
-            base = 16;
-            pos += 2;
-        }
-        else if (end - pos >= 2 && pos[0] == '0' && (pos[1] == 'b' || pos[1] == 'B'))
-        {
-            base = 2;
-            pos += 2;
-        }
-        else if (end - pos >= 2 && pos[0] == '0')
-        {
-            base = 8;
-        }
-        else
-        {
-            base = 10;
-        }
-        return;
+        base = 16;
+        pos += 2;
     }
-
-    if (base == 16 && end - pos >= 2 && pos[0] == '0' && (pos[1] == 'x' || pos[1] == 'X'))
+    else if ((prefix == 'b' || prefix == 'B') && (base == 0 || base == 2))
+    {
+        base = 2;
         pos += 2;
-    else if (base == 2 && end - pos >= 2 && pos[0] == '0' && (pos[1] == 'b' || pos[1] == 'B'))
-        pos += 2;
+    }
+    else if (base == 0)
+        base = leading_zero ? 8 : 10;
 }
 
-inline std::streamsize stream_padding_offset(const std::string & text, std::ios_base::fmtflags align) noexcept
+inline std::streamsize stream_padding_offset(const char * text, std::streamsize size, std::ios_base::fmtflags align) noexcept
 {
     if (align == std::ios_base::left)
-        return static_cast<std::streamsize>(text.size());
-    if (align != std::ios_base::internal || text.empty())
+        return size;
+    if (align != std::ios_base::internal || !size)
         return 0;
     if (text[0] == '-' || text[0] == '+')
         return 1;
-    if (text.size() >= 2 && text[0] == '0' && (text[1] == 'x' || text[1] == 'X'))
+    if (size >= 2 && text[0] == '0' && (text[1] == 'x' || text[1] == 'X'))
         return 2;
     return 0;
 }
@@ -5969,10 +4376,9 @@ rethrow_stream_cancellation()
 #    endif
 #endif
 
-inline std::ostream & write_formatted_string(std::ostream & out, const std::string & text)
+inline std::ostream & write_formatted_string(std::ostream & out, const char * text, std::streamsize size)
 {
     const std::streamsize width = out.width(0);
-    const std::streamsize size = static_cast<std::streamsize>(text.size());
 
 #if GINT_DETAIL_EXCEPTIONS_ENABLED
     if (!out.good())
@@ -5990,10 +4396,10 @@ inline std::ostream & write_formatted_string(std::ostream & out, const std::stri
             return out;
 
         const std::streamsize padding = width > size ? width - size : 0;
-        const std::streamsize before = padding ? stream_padding_offset(text, out.flags() & std::ios_base::adjustfield) : 0;
+        const std::streamsize before = padding ? stream_padding_offset(text, size, out.flags() & std::ios_base::adjustfield) : 0;
         std::streambuf & buffer = *out.rdbuf();
-        if ((before && buffer.sputn(text.data(), before) != before) || (padding && !write_stream_padding(buffer, padding, out.fill()))
-            || (before != size && buffer.sputn(text.data() + before, size - before) != size - before))
+        if ((before && buffer.sputn(text, before) != before) || (padding && !write_stream_padding(buffer, padding, out.fill()))
+            || (before != size && buffer.sputn(text + before, size - before) != size - before))
             out.setstate(std::ios_base::badbit);
 #if GINT_DETAIL_EXCEPTIONS_ENABLED
     }
@@ -6010,236 +4416,155 @@ inline std::ostream & write_formatted_string(std::ostream & out, const std::stri
     return out;
 }
 
+template <unsigned D>
+GINT_FORCE_INLINE uint64_t format_digit_group(uint32_t word, bool uppercase) noexcept
+{
+    constexpr uint64_t ones = UINT64_C(0x0101010101010101);
+    if (D == 1)
+        return '0' * ones + (((word & 255) * UINT64_C(0x8040201008040201) >> 7) & ones);
+    constexpr uint64_t mask4 = ((UINT64_C(1) << (4 * D)) - 1) * UINT64_C(0x0000000100000001);
+    constexpr uint64_t mask2 = ((UINT64_C(1) << (2 * D)) - 1) * UINT64_C(0x0001000100010001);
+    constexpr uint64_t mask = ((1u << D) - 1) * ones;
+    uint64_t lanes = word & ((UINT64_C(1) << (8 * D)) - 1);
+    lanes = (lanes | (lanes << (4 * (8 - D)))) & mask4;
+    lanes = (lanes | (lanes << (2 * (8 - D)))) & mask2;
+    lanes = (lanes | (lanes << (8 - D))) & mask;
+    if (D == 4)
+        lanes += (((lanes + 6 * ones) >> 4) & ones) * ((uppercase ? 'A' : 'a') - '0' - 10);
+    return __builtin_bswap64(lanes + '0' * ones);
+}
+
+template <size_t Bits, unsigned D, typename Storage>
+inline char * write_bit_groups(char * end, const Storage & value, size_t high, bool uppercase) noexcept
+{
+    // The caller provides at least Bits bytes. Write complete groups of
+    // eight and return the first significant digit, skipping any padding.
+    const size_t count = high / D + 1;
+    if (count <= 8)
+    {
+        const uint64_t digits = format_digit_group<D>(static_cast<uint32_t>(value.limb(0)), uppercase);
+        std::memcpy(end - 8, &digits, 8);
+        return end - count;
+    }
+    unsigned char bytes[Bits / 8 + 3];
+    std::memcpy(bytes, &value, Bits / 8);
+    std::memset(bytes + Bits / 8, 0, 3);
+    for (size_t i = 0; i < count; i += 8)
+    {
+        uint32_t word;
+        std::memcpy(&word, bytes + i / 8 * D, sizeof(word));
+        const uint64_t digits = format_digit_group<D>(word, uppercase);
+        std::memcpy(end - i - 8, &digits, 8);
+    }
+    return end - count;
+}
+
 template <size_t Bits, typename Signed>
-inline std::string to_base_string(const integer<Bits, Signed> & value, unsigned base, bool uppercase)
+inline char * write_base(char * end, const integer<Bits, Signed> & value, unsigned base, bool uppercase) noexcept
 {
     if (base == 10)
-        return to_string(value);
+        return write_decimal(end, value);
 
     const int high_bit = value.highest_bit();
     if (high_bit < 0)
-        return "0";
-
-    const unsigned bits_per_digit = (base == 16) ? 4 : (base == 8) ? 3 : 1;
-    const unsigned mask = (1u << bits_per_digit) - 1u;
-    const size_t digit_count = static_cast<size_t>(high_bit) / bits_per_digit + 1;
-    std::string out(digit_count, '\0');
-    // A zero sentinel makes every little-endian 16-bit window valid, including the top octal digit.
-    unsigned char bytes[Bits / 8 + 1];
-    std::memcpy(bytes, &value.storage_, Bits / 8);
-    bytes[Bits / 8] = 0;
-    const char * const alphabet = uppercase ? "0123456789ABCDEF" : "0123456789abcdef";
-    char * next_digit = &out[0];
+    {
+        *--end = '0';
+        return end;
+    }
 
     if (base == 16)
-    {
-        size_t i = digit_count / 2;
-        if (digit_count % 2)
-            *next_digit++ = alphabet[bytes[i]];
-        while (i)
-        {
-            const unsigned byte = bytes[--i];
-            *next_digit++ = alphabet[byte >> 4];
-            *next_digit++ = alphabet[byte & 15];
-        }
-        return out;
-    }
-
-    for (size_t digit_index = digit_count; digit_index-- > 0;)
-    {
-        const size_t bit = digit_index * bits_per_digit;
-        uint16_t pair;
-        std::memcpy(&pair, bytes + bit / 8, sizeof(pair));
-        const unsigned digit = (pair >> (bit % 8)) & mask;
-        *next_digit++ = static_cast<char>('0' + digit);
-    }
-
-    return out;
+        return write_bit_groups<Bits, 4>(end, value.storage_, high_bit, uppercase);
+    if (base == 8)
+        return write_bit_groups<Bits, 3>(end, value.storage_, high_bit, false);
+    return write_bit_groups<Bits, 1>(end, value.storage_, high_bit, false);
 }
 
 template <size_t Bits, typename Signed>
-inline std::string format_stream_value(const integer<Bits, Signed> & value, const std::ios_base::fmtflags flags)
+inline std::string to_base_string(const integer<Bits, Signed> & value, unsigned base, bool uppercase)
 {
-    const std::ios_base::fmtflags basefield = flags & std::ios_base::basefield;
-    const bool uppercase = (flags & std::ios_base::uppercase) != 0;
-    unsigned base = 10;
-    if (basefield == std::ios_base::hex)
-        base = 16;
-    else if (basefield == std::ios_base::oct)
-        base = 8;
+    char buffer[Bits];
+    char * const end = buffer + sizeof(buffer);
+    return std::string(write_base(end, value, base, uppercase), end);
+}
 
-    std::string text = to_base_string(value, base, uppercase);
-    if (base == 10)
+template <unsigned D>
+GINT_FORCE_INLINE uint32_t parse_digit_group(const char * p)
+{
+    constexpr uint64_t ones = UINT64_C(0x0101010101010101);
+    constexpr uint64_t high = 128 * ones;
+    constexpr uint64_t mask = ((1u << D) - 1) * ones;
+    uint64_t bytes;
+    std::memcpy(&bytes, p, 8);
+    if (D == 4)
     {
-        if ((flags & std::ios_base::showpos) && (text.empty() || text[0] != '-'))
-            text.insert(text.begin(), '+');
-        return text;
-    }
-
-    if ((flags & std::ios_base::showbase) && text != "0")
-    {
-        if (base == 16)
-            text.insert(0, uppercase ? "0X" : "0x");
-        else if (base == 8 && text[0] != '0')
-            text.insert(text.begin(), '0');
-    }
-    return text;
-}
-
-template <size_t Limbs, unsigned Shift>
-GINT_FORCE_INLINE void append_power_of_two_chunk(uint64_t * data, uint64_t chunk, std::true_type) noexcept
-{
-    for (size_t i = Limbs; i-- > 1;)
-        data[i] = data[i - 1];
-    data[0] = chunk;
-}
-
-template <size_t Limbs, unsigned Shift>
-GINT_FORCE_INLINE void append_power_of_two_chunk(uint64_t * data, uint64_t chunk, std::false_type) noexcept
-{
-    const unsigned inv_shift = 64u - Shift;
-    for (size_t i = Limbs; i-- > 1;)
-        data[i] = (data[i] << Shift) | (data[i - 1] >> inv_shift);
-    data[0] = (data[0] << Shift) | chunk;
-}
-
-template <unsigned Shift, size_t Bits>
-GINT_FORCE_INLINE void append_power_of_two_chunk(integer_storage<Bits> & storage, uint64_t chunk) noexcept
-{
-    append_power_of_two_chunk<Bits / 64, Shift>(storage.words, chunk, std::integral_constant<bool, Shift == 64>{});
-}
-
-template <unsigned Shift>
-GINT_FORCE_INLINE void append_power_of_two_chunk(native_storage & storage, uint64_t chunk) noexcept
-{
-    storage.value_ = (storage.value_ << Shift) | chunk;
-}
-
-template <unsigned BitsPerDigit>
-GINT_FORCE_INLINE unsigned power_of_two_digit_value(char c) noexcept
-{
-    const unsigned value = static_cast<unsigned>(static_cast<unsigned char>(c));
-    return BitsPerDigit == 4u ? hexadecimal_digit_value(value) : value - static_cast<unsigned>('0');
-}
-
-template <unsigned BitsPerDigit>
-GINT_FORCE_INLINE uint64_t parse_power_of_two_chunk(const char *& cursor, size_t count)
-{
-    const char * const end = cursor + count;
-    uint64_t chunk = 0;
-    const char * const groups_end = end - count % 4u;
-    while (cursor != groups_end)
-    {
-        unsigned digits;
-        if (BitsPerDigit < 4u)
-        {
-            constexpr unsigned mask = (1u << BitsPerDigit) - 1u;
-            constexpr unsigned byte_masks = mask * 0x01010101u;
-            constexpr unsigned pair_masks = mask * 0x00010001u;
-            constexpr unsigned low_pair_mask = (1u << (2u * BitsPerDigit)) - 1u;
-            // On supported little-endian targets the first digit is in the low byte.
-            uint32_t bytes;
-            std::memcpy(&bytes, cursor, sizeof(bytes));
-            if ((bytes & ~byte_masks) != static_cast<unsigned>('0') * 0x01010101u)
-                GINT_THROW(std::invalid_argument("gint::from_string invalid digit"));
-            const unsigned pairs = ((bytes & pair_masks) << BitsPerDigit) | ((bytes >> 8u) & pair_masks);
-            digits = ((pairs & low_pair_mask) << (2u * BitsPerDigit)) | (pairs >> 16u);
-        }
-        else
-        {
-            const unsigned first = power_of_two_digit_value<BitsPerDigit>(cursor[0]);
-            const unsigned second = power_of_two_digit_value<BitsPerDigit>(cursor[1]);
-            const unsigned third = power_of_two_digit_value<BitsPerDigit>(cursor[2]);
-            const unsigned last = power_of_two_digit_value<BitsPerDigit>(cursor[3]);
-            if ((first | second | third | last) >= 16u)
-                GINT_THROW(std::invalid_argument("gint::from_string invalid digit"));
-            digits = (first << 12u) | (second << 8u) | (third << 4u) | last;
-        }
-        chunk = (chunk << (4u * BitsPerDigit)) | digits;
-        cursor += 4;
-    }
-    constexpr unsigned base = 1u << BitsPerDigit;
-    while (cursor != end)
-    {
-        const unsigned digit = power_of_two_digit_value<BitsPerDigit>(*cursor++);
-        if (digit >= base)
+        const uint64_t folded = bytes | 32 * ones;
+        const uint64_t numeric = (bytes + (128 - '0') * ones) & ~(bytes + (127 - '9') * ones);
+        const uint64_t letters = (folded + (128 - 'a') * ones) & ~(folded + (127 - 'f') * ones);
+        if ((bytes | ~(numeric | letters)) & high)
             GINT_THROW(std::invalid_argument("gint::from_string invalid digit"));
-        chunk = (chunk << BitsPerDigit) | digit;
+        bytes = (bytes & mask) + ((bytes >> 6) & ones) * 9;
     }
-    return chunk;
+    else if ((bytes & ~mask) != '0' * ones)
+        GINT_THROW(std::invalid_argument("gint::from_string invalid digit"));
+
+    if (D == 1)
+        return static_cast<uint32_t>(((bytes & ones) * UINT64_C(0x8040201008040201)) >> 56);
+
+    // Pack pairs of digits, then groups of four. The first input byte
+    // supplies the most significant digit in the result.
+    constexpr uint64_t mask2 = ((1u << (2 * D)) - 1) * UINT64_C(0x0001000100010001);
+    constexpr uint64_t mask4 = ((1u << (4 * D)) - 1) * UINT64_C(0x0000000100000001);
+    if (D != 4)
+        bytes &= mask;
+    const uint64_t pairs = ((bytes << D) | (bytes >> 8)) & mask2;
+    const uint64_t groups = ((pairs << (2 * D)) | (pairs >> 16)) & mask4;
+    return (static_cast<uint32_t>(groups) << (4 * D)) | static_cast<uint32_t>(groups >> 32);
 }
 
-template <unsigned BitsPerDigit, size_t Bits, typename Signed>
-GINT_FORCE_INLINE integer<Bits, Signed> parse_power_of_two_range(const char * begin, const char * end)
+template <unsigned D, size_t Bits, typename Signed>
+GINT_FORCE_INLINE integer<Bits, Signed> parse_power_of_two_range(const char * begin, const char * end, bool negative)
 {
     using Int = integer<Bits, Signed>;
-    using limb_type = typename Int::limb_type;
-    constexpr size_t chunk_digits = 64u / BitsPerDigit;
-
+    if (end - begin < 8)
+    {
+        // Every digit must fit in D bits. Accumulate out-of-range bits
+        // so short strings only need one validation branch.
+        uint32_t tail = 0, invalid = 0;
+        while (begin != end)
+        {
+            const char c = *begin++;
+            const unsigned digit = D == 4 ? string_digit_value(c) : unsigned(c) - '0';
+            invalid |= digit;
+            tail = (tail << D) | digit;
+        }
+        if (invalid >= (1u << D))
+            GINT_THROW(std::invalid_argument("gint::from_string invalid digit"));
+        return Int(negative ? -int64_t(tail) : int64_t(tail));
+    }
+    if (end - begin <= 16)
+    {
+        const uint64_t lo = parse_digit_group<D>(end - 8);
+        const size_t extra = end - begin - 8;
+        const uint64_t word = extra ? (uint64_t(parse_digit_group<D>(begin)) << (D * extra)) | lo : lo;
+        return Int(negative ? -__int128(word) : __int128(word));
+    }
+    unsigned char bytes[Bits / 8 + 7] = {};
+    size_t offset = 0;
+    while (end - begin > 16)
+    {
+        end -= 16;
+        const uint64_t group = (uint64_t(parse_digit_group<D>(end)) << (8 * D)) | parse_digit_group<D>(end + 8);
+        if (offset < Bits / 8)
+            std::memcpy(bytes + offset, &group, sizeof(group));
+        offset += 2 * D;
+    }
+    const uint64_t tail = end - begin <= 8
+        ? parse_digit_group<D>(begin) >> (D * (8 - (end - begin)))
+        : (uint64_t(parse_digit_group<D>(begin)) << (D * (end - begin - 8))) | parse_digit_group<D>(end - 8);
+    if (offset < Bits / 8)
+        std::memcpy(bytes + offset, &tail, sizeof(tail));
     Int result;
-    const char * cursor = begin;
-    size_t digits_left = static_cast<size_t>(end - begin);
-    size_t current_chunk_digits = digits_left % chunk_digits;
-    if (current_chunk_digits == 0)
-        current_chunk_digits = chunk_digits;
-    bool first_chunk = true;
-
-    while (digits_left != 0)
-    {
-        const limb_type chunk = parse_power_of_two_chunk<BitsPerDigit>(cursor, current_chunk_digits);
-
-        digits_left -= current_chunk_digits;
-        if (Int::limbs <= 4)
-        {
-            if (first_chunk)
-            {
-                result.storage_.set_limb(0, chunk);
-                first_chunk = false;
-            }
-            else
-            {
-                constexpr unsigned shift = static_cast<unsigned>(chunk_digits * BitsPerDigit);
-                append_power_of_two_chunk<shift>(result.storage_, chunk);
-            }
-        }
-        else if (digits_left <= Bits / BitsPerDigit)
-        {
-            const size_t bit_offset = digits_left * BitsPerDigit;
-            if (bit_offset < Bits)
-            {
-                const size_t limb_index = bit_offset / 64u;
-                const unsigned shift = static_cast<unsigned>(bit_offset % 64u);
-                result.storage_.set_limb(limb_index, result.storage_.limb(limb_index) | (chunk << shift));
-                if (shift && limb_index + 1 < Int::limbs)
-                    result.storage_.set_limb(limb_index + 1, result.storage_.limb(limb_index + 1) | (chunk >> (64u - shift)));
-            }
-        }
-        current_chunk_digits = chunk_digits;
-    }
-    return result;
-}
-
-template <unsigned BitsPerDigit, size_t Bits, typename Signed>
-GINT_WIDE_PARSE_INLINE integer<Bits, Signed> parse_wide_power_of_two_range(const char * begin, const char * end)
-{
-    // GCC/x86 is sensitive to the layout of this large parser when it is
-    // merged into parse_string_range. Keep wide power-of-two parsing in its
-    // own code-generation unit; other compiler/architecture pairs inline it.
-    return parse_power_of_two_range<BitsPerDigit, Bits, Signed>(begin, end);
-}
-
-template <unsigned BitsPerDigit, size_t Bits, typename Signed>
-GINT_FORCE_INLINE integer<Bits, Signed> parse_signed_power_of_two_range(const char * begin, const char * end, bool negative)
-{
-    using Int = integer<Bits, Signed>;
-    const size_t digits = static_cast<size_t>(end - begin);
-    if (digits <= 64u / BitsPerDigit)
-    {
-        const uint64_t word = parse_power_of_two_chunk<BitsPerDigit>(begin, digits);
-        return negative ? -Int(word) : Int(word);
-    }
-    const auto result = Int::limbs > 4 ? parse_wide_power_of_two_range<BitsPerDigit, Bits, Signed>(begin, end)
-                                       : parse_power_of_two_range<BitsPerDigit, Bits, Signed>(begin, end);
+    std::memcpy(static_cast<void *>(&result.storage_), bytes, Bits / 8);
     return negative ? -result : result;
 }
 
@@ -6265,23 +4590,39 @@ inline integer<Bits, Signed> parse_string_range(const char * begin, const char *
 
     using Int = integer<Bits, Signed>;
 
-    // Fixed-width parsing of power-of-two bases is pure bit packing. Work from
-    // 64-bit digit chunks and place them directly into the destination limbs,
-    // so over-width input naturally wraps modulo 2^Bits.
+    // Validate every digit even when the upper groups wrap out of the result.
     if (base == 2)
-        return parse_signed_power_of_two_range<1, Bits, Signed>(pos, end, negative);
+        return parse_power_of_two_range<1, Bits, Signed>(pos, end, negative);
     if (base == 8)
-        return parse_signed_power_of_two_range<3, Bits, Signed>(pos, end, negative);
+        return parse_power_of_two_range<3, Bits, Signed>(pos, end, negative);
     if (base == 16)
-        return parse_signed_power_of_two_range<4, Bits, Signed>(pos, end, negative);
+        return parse_power_of_two_range<4, Bits, Signed>(pos, end, negative);
 
     // Keep digit packing and chunked multiplication in separate code-generation units.
+    if (base == 10)
+        return Int::parse_decimal_range(pos, end, negative);
     return Int::parse_multiply_add_range(pos, end, base, negative);
 }
 
 GINT_FORCE_INLINE uint64_t parse_decimal_chunk(const char *& cursor, size_t count)
 {
     uint64_t chunk = 0;
+    // Each lane holds two, then four digits. The first non-digit sets a high bit.
+    while (count >= 8)
+    {
+        uint64_t word;
+        std::memcpy(&word, cursor, 8);
+        cursor += 8;
+        count -= 8;
+        const uint64_t digits = word - UINT64_C(0x3030303030303030);
+        if (GINT_UNLIKELY(((word + UINT64_C(0x4646464646464646)) | digits) & UINT64_C(0x8080808080808080)))
+            GINT_THROW(std::invalid_argument("gint::from_string invalid digit"));
+        const uint64_t pairs = digits * 10 + (digits >> 8);
+        constexpr uint64_t mask = UINT64_C(0x000000ff000000ff);
+        const uint64_t even = (pairs & mask) * ((UINT64_C(1000000) << 32) + 100);
+        const uint64_t odd = ((pairs >> 16) & mask) * ((UINT64_C(10000) << 32) + 1);
+        chunk = chunk * 100000000 + ((even + odd) >> 32);
+    }
     for (size_t i = 0; i < count; ++i)
     {
         const unsigned digit = static_cast<unsigned>(static_cast<unsigned char>(*cursor++)) - static_cast<unsigned>('0');
@@ -6294,12 +4635,17 @@ GINT_FORCE_INLINE uint64_t parse_decimal_chunk(const char *& cursor, size_t coun
 } // namespace detail
 
 template <size_t Bits, typename Signed>
-GINT_FORCE_INLINE integer<Bits, Signed> integer<Bits, Signed>::parse_decimal_range(const char * cursor, const char * end, bool negative)
+GINT_X86_GCC_OUTLINE integer<Bits, Signed> integer<Bits, Signed>::parse_decimal_range(const char * cursor, const char * end, bool negative)
 {
     constexpr limb_type decimal_chunk_base = UINT64_C(10000000000000000000);
     constexpr size_t decimal_chunk_digits = 19u;
 
     const size_t digits_left = static_cast<size_t>(end - cursor);
+    if (digits_left <= decimal_chunk_digits)
+    {
+        const integer value(detail::parse_decimal_chunk(cursor, digits_left));
+        return negative ? -value : value;
+    }
     const size_t first_digits = 1u + (digits_left - 1u) % decimal_chunk_digits;
     const limb_type first = detail::parse_decimal_chunk(cursor, first_digits);
 
@@ -6318,9 +4664,6 @@ template <size_t Bits, typename Signed>
 GINT_NOINLINE integer<Bits, Signed>
 integer<Bits, Signed>::parse_multiply_add_range(const char * pos, const char * end, unsigned base, bool negative)
 {
-    if (base == 10)
-        return parse_decimal_range(pos, end, negative);
-
     const limb_type max_limb = std::numeric_limits<limb_type>::max();
     limb_type chunk_base = 1;
     size_t chunk_digits = 0;
@@ -6393,8 +4736,25 @@ inline Int from_string(const char * text, unsigned base)
 template <size_t Bits, typename Signed>
 inline std::ostream & operator<<(std::ostream & out, const integer<Bits, Signed> & value)
 {
-    const std::string text = detail::format_stream_value(value, out.flags());
-    return detail::write_formatted_string(out, text);
+    const auto flags = out.flags();
+    const auto field = flags & std::ios_base::basefield;
+    const bool upper = (flags & std::ios_base::uppercase) != 0;
+    const unsigned base = field == std::ios_base::hex ? 16u : field == std::ios_base::oct ? 8u : 10u;
+    char buffer[Bits / 3 + 10];
+    char * const end = buffer + sizeof(buffer);
+    char * pos = detail::write_base(end, value, base, upper);
+    if (base == 10)
+    {
+        if ((flags & std::ios_base::showpos) && *pos != '-')
+            *--pos = '+';
+    }
+    else if ((flags & std::ios_base::showbase) && *pos != '0')
+    {
+        if (base == 16)
+            *--pos = upper ? 'X' : 'x';
+        *--pos = '0';
+    }
+    return detail::write_formatted_string(out, pos, end - pos);
 } // LCOV_EXCL_LINE
 
 } // namespace GINT_DETAIL_CONFIG_NAMESPACE
@@ -6683,48 +5043,37 @@ struct formatter<gint::integer<Bits, Signed>>
     }
 
     template <typename LocaleRef>
-    static void apply_locale_grouping(std::string & digits, LocaleRef loc)
+    static char * apply_locale_grouping(char * first, char *& end, LocaleRef loc)
     {
 #    if !defined(FMT_USE_LOCALE) || FMT_USE_LOCALE
         const std::locale locale = loc.template get<std::locale>();
         const std::numpunct<char> & punct = std::use_facet<std::numpunct<char>>(locale);
         const std::string grouping = punct.grouping();
-        if (grouping.empty() || digits.size() < 2)
-            return;
+        if (grouping.empty() || end - first < 2)
+            return first;
 
         const char separator = punct.thousands_sep();
-        std::string grouped;
-        grouped.reserve(digits.size() + digits.size() / 3);
-
-        size_t end = digits.size();
-        size_t grouping_index = 0;
-        while (end > 0)
+        // Each separator consumes at least one digit. Keep the unread prefix
+        // intact by shifting the right edge by the maximum number of digits.
+        char * from = end;
+        end += Bits;
+        char * pos = end;
+        size_t i = 0;
+        for (;;)
         {
-            const int group_size = grouping[grouping_index];
-            if (group_size <= 0 || group_size == (std::numeric_limits<char>::max)())
-                break;
-            if (static_cast<size_t>(group_size) >= end)
-                break;
-
-            const size_t begin = end - group_size;
-            if (!grouped.empty())
-                grouped.insert(grouped.begin(), separator);
-            grouped.insert(0, digits, begin, group_size);
-            end = begin;
-            if (grouping_index + 1 < grouping.size())
-                ++grouping_index;
+            const int n = grouping[i];
+            if (n <= 0 || n == (std::numeric_limits<char>::max)() || n >= from - first)
+                return std::copy_backward(first, from, pos);
+            pos = std::copy_backward(from - n, from, pos);
+            from -= n;
+            *--pos = separator;
+            if (i + 1 < grouping.size())
+                ++i;
         }
-
-        if (end > 0)
-        {
-            if (!grouped.empty())
-                grouped.insert(grouped.begin(), separator);
-            grouped.insert(0, digits, 0, end);
-        }
-        digits.swap(grouped);
 #    else
-        (void)digits;
+        (void)end;
         (void)loc;
+        return first;
 #    endif
     }
 
@@ -6793,63 +5142,53 @@ struct formatter<gint::integer<Bits, Signed>>
                 return format_native(unsigned_value, resolved_width, ctx);
         }
 #    endif
-        std::string prefix;
-        std::string digits;
+        char buffer[2 * Bits + 3];
+        char * end = buffer + Bits + 3;
+        char * digits = end;
         if (presentation == 'c')
-        {
-            const Int magnitude = negative ? -value : value;
-            digits.assign(1, static_cast<char>(static_cast<unsigned char>(magnitude)));
-        }
-        else if (base == 10)
-        {
-            digits = gint::to_string(value);
-            if (!digits.empty() && digits[0] == '-')
-            {
-                prefix = "-";
-                digits.erase(digits.begin());
-            }
-        }
+            *--digits = static_cast<char>(static_cast<unsigned char>(negative ? -value : value));
         else
         {
-            const Int magnitude = negative ? -value : value;
-            digits = gint::detail::to_base_string(magnitude, base, uppercase);
-            if (negative)
-                prefix = "-";
+            if (base == 10)
+                digits = gint::detail::write_decimal(end, value) + negative;
+            else
+                digits = gint::detail::write_base(end, negative ? -value : value, base, uppercase);
+            if (use_localized_digits)
+                digits = apply_locale_grouping(digits, end, ctx.locale());
         }
 
-        if (use_localized_digits)
-            apply_locale_grouping(digits, ctx.locale());
-
-        if (presentation != 'c' && prefix.empty())
+        char * pos = digits;
+        if (presentation != 'c')
         {
-            if (sign == '+')
-                prefix = "+";
-            else if (sign == ' ')
-                prefix = " ";
+            if (alternate && (base == 16 || base == 2))
+            {
+                *--pos = presentation;
+                *--pos = '0';
+            }
+            else if (alternate && base == 8 && *digits != '0')
+                *--pos = '0';
+            if (negative || sign == '+' || sign == ' ')
+                *--pos = negative ? '-' : sign;
         }
 
-        if (presentation != 'c' && alternate && (digits != "0" || base == 16 || base == 2))
-        {
-            if (base == 16)
-                prefix += uppercase ? "0X" : "0x";
-            else if (base == 2)
-                prefix += uppercase ? "0B" : "0b";
-            else if (base == 8 && digits[0] != '0')
-                prefix += "0";
-        }
-
-        const size_t size = prefix.size() + digits.size();
-        const size_t padding = resolved_width > size ? resolved_width - size : 0;
+        const size_t size = static_cast<size_t>(end - pos);
+        if (resolved_width <= size)
+            return formatter<string_view>().format(string_view(pos, size), ctx);
+        const size_t padding = resolved_width - size;
         const char effective_align = (presentation == 'c' && !explicit_align && align == '>') ? '<' : align;
         const size_t left = effective_align == '<' ? 0 : effective_align == '^' ? padding / 2 : padding;
-        const bool pad_after_prefix = effective_align == '=' && !use_localized_digits;
-        auto out = ctx.out();
-        if (!pad_after_prefix)
-            out = write_fill(out, left);
-        out = std::copy(prefix.begin(), prefix.end(), out);
-        if (pad_after_prefix)
-            out = write_fill(out, left);
-        out = std::copy(digits.begin(), digits.end(), out);
+        char * const split = effective_align == '=' && !use_localized_digits ? digits : pos;
+        if (fill_size == 1 && left <= static_cast<size_t>(pos - buffer)
+            && padding - left <= static_cast<size_t>(buffer + sizeof(buffer) - end))
+        {
+            std::memmove(pos - left, pos, static_cast<size_t>(split - pos));
+            std::fill_n(split - left, left, fill[0]);
+            std::fill_n(end, padding - left, fill[0]);
+            return formatter<string_view>().format(string_view(pos - left, resolved_width), ctx);
+        }
+        auto out = std::copy(pos, split, ctx.out());
+        out = write_fill(out, left);
+        out = std::copy(split, end, out);
         return write_fill(out, padding - left);
     } // LCOV_EXCL_LINE
 };
@@ -6868,9 +5207,7 @@ struct formatter<gint::integer<Bits, Signed>>
 #undef GINT_MODZERO_CHECK
 #undef GINT_CONSTEXPR14
 #undef GINT_FORCE_INLINE
-#undef GINT_CLANG_NOINLINE
 #undef GINT_NOINLINE
-#undef GINT_COLD
 #undef GINT_HIDDEN_VISIBILITY
 #undef GINT_RESTRICT
 #undef GINT_DETAIL_HAS_BUILTIN
@@ -6878,15 +5215,14 @@ struct formatter<gint::integer<Bits, Signed>>
 #undef GINT_ARCH_AARCH64
 #undef GINT_ARCH_X86_64
 #undef GINT_DETAIL_CLANG_FRONTEND
-#undef GINT_DETAIL_APPLE_CLANG
 #undef GINT_DETAIL_X86_64_GCC
 #undef GINT_DETAIL_X86_64_CLANG
+#undef GINT_DETAIL_X86_64_FLAG_OUTPUTS
 #undef GINT_DETAIL_X86_64_CARRY_INTRINSICS
 #undef GINT_DETAIL_AARCH64_GCC
 #undef GINT_DETAIL_AARCH64_CLANG
 #undef GINT_DETAIL_AARCH64_CLANG_CARRY_BUILTINS
-#undef GINT_WIDE_SHIFT_INLINE
-#undef GINT_WIDE_PARSE_INLINE
+#undef GINT_X86_GCC_OUTLINE
 #undef GINT_DETAIL_GCC_TUNED_POLICY
 #undef GINT_DETAIL_CLANG_TUNED_POLICY
 #undef GINT_DETAIL_AARCH64_ASM_POLICY

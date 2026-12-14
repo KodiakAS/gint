@@ -814,8 +814,8 @@ inline unsigned reference_uint128_bit_count(uint128_t value)
     return bits;
 }
 
-template <typename Float>
-Float reference_binary_float(const uint256_reference & magnitude, bool negative)
+template <typename Float, size_t N>
+Float reference_binary_float(const reference_uint<N> & magnitude, bool negative)
 {
     static_assert(std::numeric_limits<Float>::radix == 2, "binary floating-point is required");
     const unsigned bit_count = reference_bit_count(magnitude);
@@ -1001,6 +1001,9 @@ void verify_float_integer_pair(const reference_uint<Bits / 64> & bits, Float val
         wide_reference_negate(ref_integer.magnitude);
     try
     {
+        require(
+            equal_float(static_cast<Float>(integer), reference_binary_float<Float>(ref_integer.magnitude, ref_integer.negative)),
+            "wide integer to floating-point differs from exact oracle");
         const reference_uint<Bits / 64> expected = reference_float_to_integer<Bits>(parts, is_signed);
         require(
             equal_wide_unsigned_bits(gint::integer<Bits, unsigned>(Int(value)), expected),
@@ -1103,44 +1106,6 @@ inline void exercise_float_conversion(const uint8_t * data, size_t size)
     static const int rounding_modes[] = {FE_TONEAREST, FE_UPWARD, FE_DOWNWARD, FE_TOWARDZERO};
     rounding_guard guard;
     require(std::fesetround(rounding_modes[input_byte(data, size, 1) & 3u]) == 0, "fesetround failed");
-
-    const gint::UInt256 unsigned_256 = gint_from_input<gint::UInt256>(data, size, 2, 32);
-    const uint256_reference ref_unsigned_256 = wide_reference_from_input<4>(data, size, 2, 32);
-    require(
-        equal_float(static_cast<double>(unsigned_256), reference_binary_float<double>(ref_unsigned_256, false)),
-        "UInt256 to double differs from exact oracle");
-    require(
-        equal_float(static_cast<long double>(unsigned_256), reference_binary_float<long double>(ref_unsigned_256, false)),
-        "UInt256 to long double differs from exact oracle");
-
-    const gint::UInt256 signed_magnitude = gint_from_input<gint::UInt256>(data, size, 2, 32, true);
-    const uint256_reference ref_signed_256 = wide_reference_from_input<4>(data, size, 2, 32, true);
-    const bool signed_256_negative = (input_byte(data, size, 1) & 0x10u) != 0;
-    gint::Int256 signed_256(signed_magnitude);
-    if (signed_256_negative)
-        signed_256 = -signed_256;
-    require(
-        equal_float(static_cast<double>(signed_256), reference_binary_float<double>(ref_signed_256, signed_256_negative)),
-        "Int256 to double differs from exact oracle");
-    require(
-        equal_float(static_cast<long double>(signed_256), reference_binary_float<long double>(ref_signed_256, signed_256_negative)),
-        "Int256 to long double differs from exact oracle");
-
-    // Keep float inputs below 2^120 so every generated value is finite on all
-    // supported GCC/Clang targets while still exercising many discarded bits.
-    const gint::UInt128 unsigned_128 = gint_from_input<gint::UInt128>(data, size, 2, 15);
-    const uint256_reference ref_unsigned_128 = wide_reference_from_input<4>(data, size, 2, 15);
-    require(
-        equal_float(static_cast<float>(unsigned_128), reference_binary_float<float>(ref_unsigned_128, false)),
-        "UInt128 to float differs from exact oracle");
-
-    const bool signed_128_negative = (input_byte(data, size, 1) & 0x20u) != 0;
-    gint::Int128 signed_128(unsigned_128);
-    if (signed_128_negative)
-        signed_128 = -signed_128;
-    require(
-        equal_float(static_cast<float>(signed_128), reference_binary_float<float>(ref_unsigned_128, signed_128_negative)),
-        "Int128 to float differs from exact oracle");
 
     const size_t float_offset = 2 + 1024 / 8;
     const float single = float_from_input<float>(data, size, float_offset);

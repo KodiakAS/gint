@@ -92,6 +92,27 @@ gint::divmod_result<gint::UInt256> qr = gint::divmod(value, divisor);
 
 完整运算符、转换、解析和错误语义由[技术规格](TECH_SPEC.md)定义。
 
+### 128 位最小值归约
+
+用 Clang 或 AppleClang 对非空的 `Int128` 或 `UInt128` 数组求最小值时，可以只在
+找到更小的元素时更新累积值。下面的函数处理有符号数组。
+
+```cpp
+gint::Int128 minimum(const gint::Int128 * values, std::size_t count)
+{
+    gint::Int128 result = values[0];
+    for (std::size_t i = 1; i < count; ++i)
+        if (values[i] < result)
+            result = values[i];
+    return result;
+}
+```
+
+`result = values[i] < result ? values[i] : result` 的两个分支都是左值。部分 Clang
+版本会先选择地址，再逐轮把 16 字节复制到栈上。上述写法可让累积值留在寄存器中。
+GCC 的结果随目标平台和符号类型变化，替换前可用[基准测试](BENCHMARKS.md)中的
+`ReduceMin` 与 `ReduceMinUpdate` 在目标环境比较。
+
 ## 无异常构建
 
 可使用 `-fno-exceptions`；错误路径的行为见

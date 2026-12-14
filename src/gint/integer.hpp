@@ -31,22 +31,21 @@ struct integer_test_access
 
     static int highest_bit(const Int & value) noexcept { return value.highest_bit(); }
 
-    static bool is_min_value(const Int & value) noexcept { return Int::is_min_value(value); }
-
-    static Int div_unsigned_path(const Int & lhs, const Int & rhs, bool negative)
+    static Int div_large(Int lhs, const Int & rhs, size_t div_limbs) noexcept
     {
-        return Division::div_unsigned_path(lhs, rhs, negative);
+        return Division::template div_large<division_output::quotient>(lhs, rhs, div_limbs);
     }
 
-    static Int div_large(Int lhs, const Int & rhs, size_t div_limbs) noexcept { return Division::div_large(lhs, rhs, div_limbs); }
-
-    static Int rem_large(Int lhs, const Int & rhs, size_t div_limbs) noexcept { return Division::rem_large(lhs, rhs, div_limbs); }
+    static Int rem_large(Int lhs, const Int & rhs, size_t div_limbs) noexcept
+    {
+        return Division::template div_large<division_output::remainder>(lhs, rhs, div_limbs);
+    }
 
     static Int div_large_2(Int lhs, const Int & rhs) noexcept { return Division::div_large_2(lhs, rhs); }
 
     static Int div_large_3(Int lhs, const Int & rhs) noexcept { return Division::div_large_3(lhs, rhs); }
 
-    static Int div_large_4(Int lhs, const Int & rhs) noexcept { return Division::div_large_4(lhs, rhs); }
+    static Int div_large_4(Int lhs, const Int & rhs) noexcept { return Division::template full_width<division_output::quotient>(lhs, rhs); }
 
     template <typename T>
     static int compare_with_float_abs(const Int & lhs_abs, T rhs_abs) noexcept

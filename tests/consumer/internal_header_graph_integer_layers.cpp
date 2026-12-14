@@ -26,7 +26,7 @@ bool exercise_integer_division()
 
 #include <sstream>
 
-#if defined(GINT_DETAIL_CONFIG_NAMESPACE) || defined(GINT_FORCE_INLINE) || defined(GINT_CLANG_NOINLINE) || defined(GINT_CONSTEXPR14)
+#if defined(GINT_DETAIL_CONFIG_NAMESPACE) || defined(GINT_FORCE_INLINE) || defined(GINT_NOINLINE) || defined(GINT_CONSTEXPR14)
 #    error "internal gint.hpp leaked private implementation macros"
 #endif
 

@@ -108,13 +108,36 @@ struct hash<gint::integer<Bits, Signed>>
     size_t operator()(const gint::integer<Bits, Signed> & value) const noexcept
     {
         using Int = gint::integer<Bits, Signed>;
-        size_t seed = 0;
-        for (size_t i = 0; i < Int::limbs; ++i)
+        if (Bits == 64)
+            return value.storage_.limb(0);
+        using u128 = unsigned __int128;
+        constexpr uint64_t scale = UINT64_C(0x9e3779b97f4a7c55);
+
+        // Vary the shift and odd multiplier by position so that
+        // repeated or permuted words do not cancel systematically.
+        uint64_t seed = value.storage_.limb(0);
+        constexpr size_t count = Bits == 128 ? Int::limbs : Int::limbs - 1;
+        for (size_t i = 1; i < count; ++i)
         {
-            const size_t h = std::hash<typename Int::limb_type>()(value.storage_.limb(i));
-            seed ^= h + static_cast<size_t>(0x9e3779b97f4a7c15ULL) + (seed << 6) + (seed >> 2);
+            const uint64_t word = value.storage_.limb(i);
+            const unsigned shift = 16 + unsigned(i);
+            const uint64_t mul = ((UINT64_C(0x243f6a88) + i * scale) & INT32_MAX) | 1;
+            seed ^= (word ^ (word >> shift)) * mul;
         }
-        return seed;
+
+        // Rotate before folding so aligned keys can change the low bucket bits.
+        const auto fold = [](u128 product, unsigned shift) -> uint64_t
+        {
+            const uint64_t low = uint64_t(product);
+            return ((low >> shift) | (low << (64 - shift))) ^ uint64_t(product >> 64);
+        };
+        const uint64_t mixed = fold(u128(seed) * scale, 19);
+        if (Bits == 128)
+            return mixed;
+
+        // On longer inputs the top word can be folded independently.
+        const uint64_t top = value.storage_.limb(Int::limbs - 1);
+        return mixed ^ fold(u128(top) * UINT64_C(0x031c7d0cc4e32cb3), 37);
     }
 };
 } // namespace std

@@ -109,6 +109,33 @@ void verify_arithmetic_oracles_against_native()
 }
 
 template <size_t Bits>
+size_t verify_equality()
+{
+    using namespace gint_differential;
+    using UInt = gint::integer<Bits, unsigned>;
+    constexpr uint64_t seed = 0xa66b0;
+    deterministic_rng rng(seed);
+    reference_uint<Bits / 64> initial;
+    for (auto & word : initial.limbs)
+        word = rng.next();
+    const UInt lhs = gint_from_reference<UInt>(initial);
+    for (size_t i = 0; i <= UInt::limbs; ++i)
+    {
+        auto other = initial;
+        if (i < UInt::limbs)
+            other.limbs[i] ^= uint64_t(1) << (rng.next() % 64);
+        const UInt rhs = gint_from_reference<UInt>(other);
+        const bool equal = wide_reference_compare(initial, other) == 0;
+        if ((lhs == rhs) != equal || (lhs != rhs) == equal)
+        {
+            std::cerr << "equality failure: bits=" << Bits << ", seed=" << seed << ", index=" << i << '\n';
+            throw std::runtime_error("single-limb comparison differs");
+        }
+    }
+    return UInt::limbs + 1;
+}
+
+template <size_t Bits>
 size_t verify_scalar_chains()
 {
     using namespace gint_differential;
@@ -687,6 +714,13 @@ void verify_int128_high_divisor_transitions()
     }
 }
 
+template <size_t Bits, typename Float>
+void verify_ieee_truncation(const gint_differential::reference_float_parts<Float> & parts, Float input)
+{
+    using namespace gint_differential;
+    verify_float_integer<Bits>(reference_float_to_integer<Bits>(parts, false), input);
+}
+
 template <typename Float, typename Word>
 void verify_ieee_input_words(int exponent_bits)
 {
@@ -717,12 +751,16 @@ void verify_ieee_input_words(int exponent_bits)
                     // Use the independent oracle's truncation to exercise equality
                     // and fractional tails, as well as comparisons to random integers.
                     const reference_float_parts<Float> parts(input);
-                    verify_float_integer<128>(reference_float_to_integer<128>(parts, false), input);
+                    verify_ieee_truncation<64>(parts, input);
+                    verify_ieee_truncation<128>(parts, input);
+                    verify_ieee_truncation<256>(parts, input);
+                    verify_ieee_truncation<512>(parts, input);
+                    verify_ieee_truncation<1024>(parts, input);
                 }
                 catch (const std::exception &)
                 {
-                    std::cerr << "128-bit float input: seed=" << seed << ", precision=" << fraction_bits + 1 << ", raw=0x" << std::hex
-                              << bits << std::dec << ", shape=" << shape << '\n';
+                    std::cerr << "IEEE input: seed=" << seed << ", precision=" << fraction_bits + 1 << ", raw=0x" << std::hex << bits
+                              << std::dec << ", shape=" << shape << '\n';
                     throw;
                 }
             }
@@ -779,6 +817,8 @@ int main(int argc, char ** argv)
     {
         const size_t iterations_per_seed = argc > 1 ? parse_iterations(argv[1]) : 512;
         verify_arithmetic_oracles_against_native();
+        const size_t equality_cases
+            = verify_equality<64>() + verify_equality<128>() + verify_equality<256>() + verify_equality<512>() + verify_equality<1024>();
         const size_t scalar_cases = verify_scalar_chains<64>() + verify_scalar_chains<128>() + verify_scalar_chains<256>()
             + verify_scalar_chains<512>() + verify_scalar_chains<1024>();
         size_t division_cases = verify_unsigned_division_normalization<64>();
@@ -844,7 +884,8 @@ int main(int argc, char ** argv)
         }
 
         std::cout << "differential checks passed: " << total << " deterministic cases, " << division_cases
-                  << " division normalization cases, " << scalar_cases << " scalar add/sub cases\n";
+                  << " division normalization cases, " << scalar_cases << " scalar add/sub cases, " << equality_cases
+                  << " equality cases\n";
         return 0;
     }
     catch (const std::exception & error)

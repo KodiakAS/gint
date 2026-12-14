@@ -10,6 +10,8 @@
 #    error "The code-generation contract supports GCC and Clang only"
 #endif
 
+using UInt64 = gint::integer<64, unsigned>;
+using gint::UInt128;
 using gint::UInt256;
 using UInt512 = gint::integer<512, unsigned>;
 using UInt1024 = gint::integer<1024, unsigned>;
@@ -60,6 +62,16 @@ GINT_PERF_NOINLINE UInt256 gint_perf_u64_add_256_value(std::uint64_t lhs, const 
 GINT_PERF_NOINLINE UInt256 gint_perf_sub_u64_256_value(const UInt256 * lhs, std::uint64_t rhs)
 {
     return *lhs - rhs;
+}
+
+GINT_PERF_NOINLINE void gint_perf_add_assign_u64_256(UInt256 * value, std::uint64_t rhs)
+{
+    *value += rhs;
+}
+
+GINT_PERF_NOINLINE void gint_perf_sub_assign_u64_256(UInt256 * value, std::uint64_t rhs)
+{
+    *value -= rhs;
 }
 
 GINT_PERF_NOINLINE void gint_perf_add_u64_512(UInt512 * out, const UInt512 * lhs, std::uint64_t rhs)
@@ -126,9 +138,39 @@ GINT_PERF_NOINLINE UInt1024 gint_perf_sub_u64_1024_value(const UInt1024 * lhs, s
 #    pragma clang diagnostic pop
 #endif
 
+GINT_PERF_NOINLINE void gint_perf_div256_billion(UInt256 * out, const UInt256 * value)
+{
+    *out = *value / UINT64_C(1000000000);
+}
+
+GINT_PERF_NOINLINE std::uint64_t gint_perf_mod256_billion(const UInt256 * value)
+{
+    return static_cast<std::uint64_t>(*value % UINT64_C(1000000000));
+}
+
+GINT_PERF_NOINLINE double gint_perf_u256_to_double(const UInt256 * value)
+{
+    return static_cast<double>(*value);
+}
+
 GINT_PERF_NOINLINE void gint_perf_mul256(gint::UInt256 * out, const gint::UInt256 * lhs, const gint::UInt256 * rhs)
 {
     *out = *lhs * *rhs;
+}
+
+GINT_PERF_NOINLINE void gint_perf_mul_assign256(UInt256 * value, const UInt256 * rhs)
+{
+    *value *= *rhs;
+}
+
+GINT_PERF_NOINLINE void gint_perf_or128_u64(gint::UInt128 * out, const gint::UInt128 * lhs, std::uint64_t rhs)
+{
+    *out = *lhs | rhs;
+}
+
+GINT_PERF_NOINLINE void gint_perf_div128_u32(gint::UInt128 * out, const gint::UInt128 * lhs, std::uint32_t rhs)
+{
+    *out = *lhs / rhs;
 }
 
 GINT_PERF_NOINLINE void gint_perf_mul_u32(gint::UInt256 * out, const gint::UInt256 * lhs, std::uint32_t rhs)
@@ -166,9 +208,64 @@ GINT_PERF_NOINLINE void gint_perf_shift_right512(UInt512 * out, const UInt512 * 
     *out = *value >> shift;
 }
 
-GINT_PERF_NOINLINE bool gint_perf_equal256(const gint::UInt256 * lhs, const gint::UInt256 * rhs)
+GINT_PERF_NOINLINE void gint_perf_shift_left1024(UInt1024 * out, const UInt1024 * value, unsigned int shift)
+{
+    *out = *value << shift;
+}
+
+GINT_PERF_NOINLINE void gint_perf_shift_right1024(UInt1024 * out, const UInt1024 * value, unsigned int shift)
+{
+    *out = *value >> shift;
+}
+
+GINT_PERF_NOINLINE bool gint_perf_equal64(const UInt64 * lhs, const UInt64 * rhs)
 {
     return *lhs == *rhs;
+}
+
+GINT_PERF_NOINLINE bool gint_perf_not_equal64(const UInt64 * lhs, const UInt64 * rhs)
+{
+    return *lhs != *rhs;
+}
+
+GINT_PERF_NOINLINE bool gint_perf_equal128(const UInt128 * lhs, const UInt128 * rhs)
+{
+    return *lhs == *rhs;
+}
+
+GINT_PERF_NOINLINE bool gint_perf_not_equal128(const UInt128 * lhs, const UInt128 * rhs)
+{
+    return *lhs != *rhs;
+}
+
+GINT_PERF_NOINLINE bool gint_perf_equal256(const UInt256 * lhs, const UInt256 * rhs)
+{
+    return *lhs == *rhs;
+}
+
+GINT_PERF_NOINLINE bool gint_perf_not_equal256(const UInt256 * lhs, const UInt256 * rhs)
+{
+    return *lhs != *rhs;
+}
+
+GINT_PERF_NOINLINE bool gint_perf_equal512(const UInt512 * lhs, const UInt512 * rhs)
+{
+    return *lhs == *rhs;
+}
+
+GINT_PERF_NOINLINE bool gint_perf_not_equal512(const UInt512 * lhs, const UInt512 * rhs)
+{
+    return *lhs != *rhs;
+}
+
+GINT_PERF_NOINLINE bool gint_perf_equal1024(const UInt1024 * lhs, const UInt1024 * rhs)
+{
+    return *lhs == *rhs;
+}
+
+GINT_PERF_NOINLINE bool gint_perf_not_equal1024(const UInt1024 * lhs, const UInt1024 * rhs)
+{
+    return *lhs != *rhs;
 }
 
 GINT_PERF_NOINLINE void gint_perf_div_u32(gint::UInt256 * quotient, const gint::UInt256 * dividend, std::uint32_t divisor)
@@ -196,7 +293,7 @@ GINT_PERF_NOINLINE std::uint64_t gint_perf_mod_u64(const gint::UInt256 * dividen
 
 GINT_PERF_NOINLINE unsigned gint_perf_hex_digit(unsigned char value)
 {
-    return gint::detail::hexadecimal_digit_value(value);
+    return gint::detail::string_digit_value(static_cast<char>(value));
 }
 
 GINT_PERF_NOINLINE void gint_perf_u128_from_double(gint::UInt128 * out, double value)
@@ -408,6 +505,24 @@ gint_perf_divmod128_band126_127(
 GINT_PERF_NOINLINE void gint_perf_u128_increment(gint::UInt128 * value)
 {
     ++*value;
+}
+
+GINT_PERF_NOINLINE void gint_perf_i128_reduce_min_update(gint::Int128 * out, const gint::Int128 * values)
+{
+    gint::Int128 result = values[0];
+    for (unsigned i = 1; i < 256; ++i)
+        if (values[i] < result)
+            result = values[i];
+    *out = result;
+}
+
+GINT_PERF_NOINLINE void gint_perf_u128_reduce_min_update(gint::UInt128 * out, const gint::UInt128 * values)
+{
+    gint::UInt128 result = values[0];
+    for (unsigned i = 1; i < 256; ++i)
+        if (values[i] < result)
+            result = values[i];
+    *out = result;
 }
 
 GINT_PERF_NOINLINE void gint_perf_u128_reduce_sum(gint::UInt128 * out, const gint::UInt128 * values)

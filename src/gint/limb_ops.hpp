@@ -36,7 +36,7 @@ template <size_t Bits, typename Signed>
 integer<Bits, Signed> parse_string_range(const char * begin, const char * end, unsigned base);
 
 template <unsigned BitsPerDigit, size_t Bits, typename Signed>
-integer<Bits, Signed> parse_power_of_two_range(const char * begin, const char * end);
+integer<Bits, Signed> parse_power_of_two_range(const char * begin, const char * end, bool negative);
 
 template <size_t Bits>
 struct storage_count
@@ -89,18 +89,18 @@ GINT_CONSTEXPR14 GINT_FORCE_INLINE void store_u128(uint64_t * data, unsigned __i
     data[1] = static_cast<uint64_t>(value >> 64);
 }
 
-template <size_t L>
+template <size_t L, size_t First>
 struct limb_difference
 {
     template <typename Storage>
     static constexpr uint64_t eval(const Storage & lhs, const Storage & rhs) noexcept
     {
-        return (lhs.words[L - 1] ^ rhs.words[L - 1]) | limb_difference<L - 1>::eval(lhs, rhs);
+        return (lhs.words[L - 1] ^ rhs.words[L - 1]) | limb_difference<L - 1, First>::eval(lhs, rhs);
     }
 };
 
-template <>
-struct limb_difference<0>
+template <size_t First>
+struct limb_difference<First, First>
 {
     template <typename Storage>
     static constexpr uint64_t eval(const Storage &, const Storage &) noexcept
@@ -112,30 +112,35 @@ struct limb_difference<0>
 // Compute the high 128 bits of a 128x128->256 multiplication using
 // 64x64 partial products. Inlines well on GCC/Clang and maps to umulh
 // on AArch64 and efficient MUL+SHRD sequences on x86_64.
-inline unsigned __int128 mulhi_u128(unsigned __int128 a, unsigned __int128 b) noexcept
+GINT_FORCE_INLINE unsigned __int128
+mulhi_u128(unsigned __int128 a, unsigned __int128 b, uint64_t * low = nullptr, unsigned __int128 upper = 0) noexcept
 {
     const unsigned __int128 a0 = static_cast<uint64_t>(a);
     const unsigned __int128 a1 = a >> 64;
     const unsigned __int128 b0 = static_cast<uint64_t>(b);
     const unsigned __int128 b1 = b >> 64;
+    const unsigned __int128 high = upper + a1 * b1;
     const unsigned __int128 t0 = a0 * b0;
-    const unsigned __int128 t1 = a0 * b1;
-    const unsigned __int128 t2 = a1 * b0;
-    const unsigned __int128 t3 = a1 * b1;
-    const unsigned __int128 mid = (t0 >> 64) + static_cast<uint64_t>(t1) + static_cast<uint64_t>(t2);
-    return t3 + (t1 >> 64) + (t2 >> 64) + (mid >> 64);
+    const unsigned __int128 t1 = a0 * b1 + (t0 >> 64);
+    const unsigned __int128 t2 = a1 * b0 + static_cast<uint64_t>(t1);
+    if (low)
+    {
+        low[0] = static_cast<uint64_t>(t0);
+        low[1] = static_cast<uint64_t>(t2);
+    }
+    return high + (t1 >> 64) + (t2 >> 64);
 }
 
 // Fast high-half multiply for division reciprocal paths where the middle
 // accumulation is proven not to wrap modulo 2^128. Use mulhi_u128 for the
 // general 128x128->256 high-half contract.
-inline unsigned __int128 mulhi_u128_no_middle_wrap(unsigned __int128 a, unsigned __int128 b) noexcept
+inline unsigned __int128 mulhi_u128_no_middle_wrap(unsigned __int128 a, unsigned __int128 b, bool narrow = false) noexcept
 {
     const unsigned __int128 a0 = static_cast<uint64_t>(a);
     const unsigned __int128 a1 = a >> 64;
     const unsigned __int128 b0 = static_cast<uint64_t>(b);
     const unsigned __int128 b1 = b >> 64;
-    const unsigned __int128 t0 = a0 * b0;
+    const unsigned __int128 t0 = narrow ? 0 : a0 * b0;
     const unsigned __int128 t1 = a0 * b1;
     const unsigned __int128 t2 = a1 * b0;
     const unsigned __int128 t3 = a1 * b1;
@@ -149,41 +154,27 @@ GINT_FORCE_INLINE uint64_t divrem_u128_u64(uint64_t low, uint64_t divisor, uint6
     // The high limb on entry must be below the nonzero divisor so the
     // quotient fits in one limb. The returned remainder preserves that bound.
     // A register operand supplies the size in Intel syntax and avoids a spill.
+#    if GINT_DETAIL_X86_64_GCC && !GINT_DETAIL_CLANG_FRONTEND && __GNUC__ >= 8
+    unsigned __int128 pair;
+    __asm__("div{q %[divisor]| %[divisor]}" : "=A"(pair) : "a"(low), "d"(remainder), [divisor] "r"(divisor) : "cc");
+    remainder = static_cast<uint64_t>(pair >> 64);
+    return static_cast<uint64_t>(pair);
+#    else
     __asm__("div{q %[divisor]| %[divisor]}" : "+a"(low), "+d"(remainder) : [divisor] "r"(divisor) : "cc");
     return low;
+#    endif
 }
 #endif
 
-// Add two 64-bit unsigned values and accumulate carry count (0 or 1) into c.
-// Returns the 64-bit sum; c is incremented if overflow occurs.
-inline uint64_t addc64(uint64_t a, uint64_t b, uint64_t & c) noexcept
-{
-    uint64_t s = a + b;
-    c += (s < a);
-    return s;
-}
-
-template <size_t L>
-GINT_CONSTEXPR14 inline void add_limbs_copy_scalar(uint64_t * dst, const uint64_t * lhs, const uint64_t * rhs) noexcept
-{
-    unsigned __int128 carry = 0;
-    for (size_t i = 0; i < L; ++i)
-    {
-        unsigned __int128 sum = static_cast<unsigned __int128>(lhs[i]) + rhs[i] + carry;
-        dst[i] = static_cast<uint64_t>(sum);
-        carry = sum >> 64;
-    }
-}
-
-// With no builtin in C++14 or later, the scalar path also serves runtime calls.
-GINT_FORCE_INLINE constexpr bool use_constexpr_limb_path() noexcept
+// Older GCC can identify a known integral argument during constant evaluation.
+GINT_FORCE_INLINE constexpr bool use_constexpr_limb_path(uint64_t word) noexcept
 {
 #if __cplusplus < 201402L
-    return false;
+    return (void)word, false;
 #elif GINT_HAS_IS_CONSTANT_EVALUATED
-    return __builtin_is_constant_evaluated();
+    return (void)word, __builtin_is_constant_evaluated();
 #else
-    return true;
+    return __builtin_constant_p(word);
 #endif
 }
 
@@ -234,224 +225,98 @@ GINT_FORCE_INLINE uint64_t sub_with_borrow(uint64_t lhs, uint64_t rhs, limb_carr
 #endif
 
 template <size_t L, bool Subtract>
-GINT_FORCE_INLINE void add_sub_limbs_copy_runtime(uint64_t * dst, const uint64_t * lhs, const uint64_t * rhs) noexcept
+GINT_FORCE_INLINE void add_sub_runtime(uint64_t * dst, const uint64_t * lhs, const uint64_t * rhs) noexcept
 {
+#if GINT_DETAIL_AARCH64_GCC && GINT_ENABLE_AARCH64_LIMB_ASM
+    if (L >= 4)
+    {
+        uint64_t bit = 0;
+        for (size_t i = 0; i < L; i += 4)
+        {
+            if (!Subtract)
+                __asm__("cmp %[bit], #1\n\t"
+                        "adcs %0, %5, %x9\n\t"
+                        "adcs %1, %6, %x10\n\t"
+                        "adcs %2, %7, %x11\n\t"
+                        "adcs %3, %8, %x12\n\t"
+                        "cset %[bit], cs"
+                        : "=&r"(dst[i + 0]), "=&r"(dst[i + 1]), "=&r"(dst[i + 2]), "=&r"(dst[i + 3]), [bit] "+r"(bit)
+                        : "r"(lhs[i + 0]),
+                          "r"(lhs[i + 1]),
+                          "r"(lhs[i + 2]),
+                          "r"(lhs[i + 3]),
+                          "rZ"(rhs[i + 0]),
+                          "rZ"(rhs[i + 1]),
+                          "rZ"(rhs[i + 2]),
+                          "rZ"(rhs[i + 3])
+                        : "cc");
+            else
+                __asm__("cmp xzr, %[bit]\n\t"
+                        "sbcs %0, %5, %x9\n\t"
+                        "sbcs %1, %6, %x10\n\t"
+                        "sbcs %2, %7, %x11\n\t"
+                        "sbcs %3, %8, %x12\n\t"
+                        "cset %[bit], cc"
+                        : "=&r"(dst[i + 0]), "=&r"(dst[i + 1]), "=&r"(dst[i + 2]), "=&r"(dst[i + 3]), [bit] "+r"(bit)
+                        : "r"(lhs[i + 0]),
+                          "r"(lhs[i + 1]),
+                          "r"(lhs[i + 2]),
+                          "r"(lhs[i + 3]),
+                          "rZ"(rhs[i + 0]),
+                          "rZ"(rhs[i + 1]),
+                          "rZ"(rhs[i + 2]),
+                          "rZ"(rhs[i + 3])
+                        : "cc");
+        }
+        return;
+    }
+#elif GINT_DETAIL_X86_64_GCC && GINT_DETAIL_X86_64_CARRY_INTRINSICS
+    if (L == 4)
+    {
+        uint64_t x0 = lhs[0], x1 = lhs[1], x2 = lhs[2], x3 = lhs[3];
+        if (!Subtract)
+            __asm__("{addq %4, %0|add %0, %4}\n\t"
+                    "{adcq %5, %1|adc %1, %5}\n\t"
+                    "{adcq %6, %2|adc %2, %6}\n\t"
+                    "{adcq %7, %3|adc %3, %7}"
+                    : "+&r"(x0), "+&r"(x1), "+&r"(x2), "+r"(x3)
+                    : "rm"(rhs[0]), "rm"(rhs[1]), "rm"(rhs[2]), "rm"(rhs[3])
+                    : "cc");
+        else
+            __asm__("{subq %4, %0|sub %0, %4}\n\t"
+                    "{sbbq %5, %1|sbb %1, %5}\n\t"
+                    "{sbbq %6, %2|sbb %2, %6}\n\t"
+                    "{sbbq %7, %3|sbb %3, %7}"
+                    : "+&r"(x0), "+&r"(x1), "+&r"(x2), "+r"(x3)
+                    : "rm"(rhs[0]), "rm"(rhs[1]), "rm"(rhs[2]), "rm"(rhs[3])
+                    : "cc");
+        dst[0] = x0;
+        dst[1] = x1;
+        dst[2] = x2;
+        dst[3] = x3;
+        return;
+    }
+#endif
     limb_carry_type carry = 0;
     for (size_t i = 0; i < L; ++i)
-        dst[i] = Subtract ? sub_with_borrow(lhs[i], rhs[i], carry) : add_with_carry(lhs[i], rhs[i], carry);
-}
-
-template <size_t L>
-GINT_FORCE_INLINE void add_limbs_copy_runtime(uint64_t * dst, const uint64_t * lhs, const uint64_t * rhs) noexcept
-{
-    add_sub_limbs_copy_runtime<L, false>(dst, lhs, rhs);
-}
-
-template <>
-GINT_FORCE_INLINE void add_limbs_copy_runtime<1>(uint64_t * dst, const uint64_t * lhs, const uint64_t * rhs) noexcept
-{
-    dst[0] = lhs[0] + rhs[0];
-}
-
-template <>
-GINT_FORCE_INLINE void add_limbs_copy_runtime<4>(uint64_t * dst, const uint64_t * lhs, const uint64_t * rhs) noexcept
-{
-#if GINT_DETAIL_X86_64_CLANG && GINT_DETAIL_X86_64_CARRY_INTRINSICS
-    unsigned long long r0;
-    unsigned long long r1;
-    unsigned long long r2;
-    unsigned long long r3;
-    unsigned char c = _addcarry_u64(0, static_cast<unsigned long long>(lhs[0]), static_cast<unsigned long long>(rhs[0]), &r0);
-    c = _addcarry_u64(c, static_cast<unsigned long long>(lhs[1]), static_cast<unsigned long long>(rhs[1]), &r1);
-    c = _addcarry_u64(c, static_cast<unsigned long long>(lhs[2]), static_cast<unsigned long long>(rhs[2]), &r2);
-    _addcarry_u64(c, static_cast<unsigned long long>(lhs[3]), static_cast<unsigned long long>(rhs[3]), &r3);
-    dst[0] = static_cast<uint64_t>(r0);
-    dst[1] = static_cast<uint64_t>(r1);
-    dst[2] = static_cast<uint64_t>(r2);
-    dst[3] = static_cast<uint64_t>(r3);
-    return;
-#elif GINT_ARCH_AARCH64 && GINT_ENABLE_AARCH64_LIMB_ASM
-    __asm__ __volatile__("ldp x8, x9, [%[lhs]]\n\t"
-                         "ldp x10, x11, [%[lhs], #16]\n\t"
-                         "ldp x12, x13, [%[rhs]]\n\t"
-                         "ldp x14, x15, [%[rhs], #16]\n\t"
-                         "adds x8, x8, x12\n\t"
-                         "adcs x9, x9, x13\n\t"
-                         "adcs x10, x10, x14\n\t"
-                         "adc  x11, x11, x15\n\t"
-                         "stp x8, x9, [%[dst]]\n\t"
-                         "stp x10, x11, [%[dst], #16]"
-                         :
-                         : [dst] "r"(dst), [lhs] "r"(lhs), [rhs] "r"(rhs)
-                         : "x8", "x9", "x10", "x11", "x12", "x13", "x14", "x15", "cc", "memory");
-    return;
-#endif
-    using u128 = unsigned __int128;
-    const u128 lo_a = (u128(lhs[1]) << 64) | lhs[0];
-    const u128 lo_b = (u128(rhs[1]) << 64) | rhs[0];
-    const u128 hi_a = (u128(lhs[3]) << 64) | lhs[2];
-    const u128 hi_b = (u128(rhs[3]) << 64) | rhs[2];
-
-    const u128 lo_sum = lo_a + lo_b;
-    const u128 carry = lo_sum < lo_a;
-    const u128 hi_sum = hi_a + hi_b + carry;
-
-    dst[0] = static_cast<uint64_t>(lo_sum);
-    dst[1] = static_cast<uint64_t>(lo_sum >> 64);
-    dst[2] = static_cast<uint64_t>(hi_sum);
-    dst[3] = static_cast<uint64_t>(hi_sum >> 64);
-}
-
-template <size_t L>
-GINT_CONSTEXPR14 inline void add_limbs_copy(uint64_t * dst, const uint64_t * lhs, const uint64_t * rhs) noexcept
-{
-    if (use_constexpr_limb_path())
-        add_limbs_copy_scalar<L>(dst, lhs, rhs);
-    else
-        add_limbs_copy_runtime<L>(dst, lhs, rhs);
-}
-
-template <size_t L>
-GINT_CONSTEXPR14 inline void add_limbs(uint64_t * lhs, const uint64_t * rhs) noexcept
-{
-    add_limbs_copy<L>(lhs, lhs, rhs);
-}
-
-template <size_t L>
-GINT_CONSTEXPR14 inline void sub_limbs_copy_scalar(uint64_t * dst, const uint64_t * lhs, const uint64_t * rhs) noexcept
-{
-    unsigned __int128 borrow = 0;
-    for (size_t i = 0; i < L; ++i)
     {
-        unsigned __int128 lhs_i = lhs[i];
-        unsigned __int128 subtrahend = static_cast<unsigned __int128>(rhs[i]) + borrow;
-        dst[i] = static_cast<uint64_t>(lhs_i - subtrahend);
-        borrow = lhs_i < subtrahend;
+        dst[i] = Subtract ? sub_with_borrow(lhs[i], rhs[i], carry) : add_with_carry(lhs[i], rhs[i], carry);
     }
 }
 
-template <size_t L>
-GINT_FORCE_INLINE void sub_limbs_copy_runtime(uint64_t * dst, const uint64_t * lhs, const uint64_t * rhs) noexcept
+template <size_t L, bool Subtract>
+GINT_CONSTEXPR14 GINT_FORCE_INLINE void add_sub_limbs(uint64_t * dst, const uint64_t * lhs, const uint64_t * rhs) noexcept
 {
-    add_sub_limbs_copy_runtime<L, true>(dst, lhs, rhs);
-}
-
-template <>
-GINT_FORCE_INLINE void sub_limbs_copy_runtime<4>(uint64_t * dst, const uint64_t * lhs, const uint64_t * rhs) noexcept
-{
-#if GINT_DETAIL_X86_64_CARRY_INTRINSICS
-    unsigned long long r0;
-    unsigned long long r1;
-    unsigned long long r2;
-    unsigned long long r3;
-    unsigned char b = _subborrow_u64(0, static_cast<unsigned long long>(lhs[0]), static_cast<unsigned long long>(rhs[0]), &r0);
-    b = _subborrow_u64(b, static_cast<unsigned long long>(lhs[1]), static_cast<unsigned long long>(rhs[1]), &r1);
-    b = _subborrow_u64(b, static_cast<unsigned long long>(lhs[2]), static_cast<unsigned long long>(rhs[2]), &r2);
-    _subborrow_u64(b, static_cast<unsigned long long>(lhs[3]), static_cast<unsigned long long>(rhs[3]), &r3);
-    dst[0] = static_cast<uint64_t>(r0);
-    dst[1] = static_cast<uint64_t>(r1);
-    dst[2] = static_cast<uint64_t>(r2);
-    dst[3] = static_cast<uint64_t>(r3);
-    return;
-#elif GINT_ARCH_AARCH64 && GINT_ENABLE_AARCH64_LIMB_ASM
-    __asm__ __volatile__("ldp x8, x9, [%[lhs]]\n\t"
-                         "ldp x10, x11, [%[lhs], #16]\n\t"
-                         "ldp x12, x13, [%[rhs]]\n\t"
-                         "ldp x14, x15, [%[rhs], #16]\n\t"
-                         "subs x8, x8, x12\n\t"
-                         "sbcs x9, x9, x13\n\t"
-                         "sbcs x10, x10, x14\n\t"
-                         "sbc  x11, x11, x15\n\t"
-                         "stp x8, x9, [%[dst]]\n\t"
-                         "stp x10, x11, [%[dst], #16]"
-                         :
-                         : [dst] "r"(dst), [lhs] "r"(lhs), [rhs] "r"(rhs)
-                         : "x8", "x9", "x10", "x11", "x12", "x13", "x14", "x15", "cc", "memory");
-    return;
-#endif
-    using u128 = unsigned __int128;
-    const u128 lo_a = (u128(lhs[1]) << 64) | lhs[0];
-    const u128 lo_b = (u128(rhs[1]) << 64) | rhs[0];
-    const u128 hi_a = (u128(lhs[3]) << 64) | lhs[2];
-    const u128 hi_b = (u128(rhs[3]) << 64) | rhs[2];
-
-    const u128 lo_diff = lo_a - lo_b;
-    const u128 borrow = lo_a < lo_b;
-    const u128 hi_diff = hi_a - hi_b - borrow;
-
-    dst[0] = static_cast<uint64_t>(lo_diff);
-    dst[1] = static_cast<uint64_t>(lo_diff >> 64);
-    dst[2] = static_cast<uint64_t>(hi_diff);
-    dst[3] = static_cast<uint64_t>(hi_diff >> 64);
-}
-
-template <size_t L>
-GINT_CONSTEXPR14 inline void sub_limbs_copy(uint64_t * dst, const uint64_t * lhs, const uint64_t * rhs) noexcept
-{
-    if (use_constexpr_limb_path())
-        sub_limbs_copy_scalar<L>(dst, lhs, rhs);
-    else
-        sub_limbs_copy_runtime<L>(dst, lhs, rhs);
-}
-
-template <size_t L>
-GINT_CONSTEXPR14 inline void sub_limbs(uint64_t * lhs, const uint64_t * rhs) noexcept
-{
-    sub_limbs_copy<L>(lhs, lhs, rhs);
-}
-
-template <size_t L>
-GINT_CONSTEXPR14 GINT_FORCE_INLINE void
-bit_and_limbs(uint64_t * GINT_RESTRICT dst, const uint64_t * GINT_RESTRICT lhs, const uint64_t * GINT_RESTRICT rhs) noexcept
-{
+    if (L > 1 && !use_constexpr_limb_path(lhs[0] ^ rhs[0]))
+        return add_sub_runtime<L, Subtract>(dst, lhs, rhs);
+    unsigned __int128 carry = 0;
     for (size_t i = 0; i < L; ++i)
-        dst[i] = lhs[i] & rhs[i];
-}
-
-template <>
-GINT_CONSTEXPR14 GINT_FORCE_INLINE void
-bit_and_limbs<4>(uint64_t * GINT_RESTRICT dst, const uint64_t * GINT_RESTRICT lhs, const uint64_t * GINT_RESTRICT rhs) noexcept
-{
-    dst[0] = lhs[0] & rhs[0];
-    dst[1] = lhs[1] & rhs[1];
-    dst[2] = lhs[2] & rhs[2];
-    dst[3] = lhs[3] & rhs[3];
-}
-
-template <size_t L>
-GINT_CONSTEXPR14 GINT_FORCE_INLINE void
-bit_or_limbs(uint64_t * GINT_RESTRICT dst, const uint64_t * GINT_RESTRICT lhs, const uint64_t * GINT_RESTRICT rhs) noexcept
-{
-    for (size_t i = 0; i < L; ++i)
-        dst[i] = lhs[i] | rhs[i];
-}
-
-template <>
-GINT_CONSTEXPR14 GINT_FORCE_INLINE void
-bit_or_limbs<4>(uint64_t * GINT_RESTRICT dst, const uint64_t * GINT_RESTRICT lhs, const uint64_t * GINT_RESTRICT rhs) noexcept
-{
-    dst[0] = lhs[0] | rhs[0];
-    dst[1] = lhs[1] | rhs[1];
-    dst[2] = lhs[2] | rhs[2];
-    dst[3] = lhs[3] | rhs[3];
-}
-
-template <size_t L>
-GINT_CONSTEXPR14 GINT_FORCE_INLINE void
-bit_xor_limbs(uint64_t * GINT_RESTRICT dst, const uint64_t * GINT_RESTRICT lhs, const uint64_t * GINT_RESTRICT rhs) noexcept
-{
-    for (size_t i = 0; i < L; ++i)
-        dst[i] = lhs[i] ^ rhs[i];
-}
-
-template <>
-GINT_CONSTEXPR14 GINT_FORCE_INLINE void
-bit_xor_limbs<4>(uint64_t * GINT_RESTRICT dst, const uint64_t * GINT_RESTRICT lhs, const uint64_t * GINT_RESTRICT rhs) noexcept
-{
-    dst[0] = lhs[0] ^ rhs[0];
-    dst[1] = lhs[1] ^ rhs[1];
-    dst[2] = lhs[2] ^ rhs[2];
-    dst[3] = lhs[3] ^ rhs[3];
+    {
+        const unsigned __int128 x = lhs[i];
+        const unsigned __int128 y = rhs[i] + carry;
+        dst[i] = static_cast<uint64_t>(Subtract ? x - y : x + y);
+        carry = Subtract ? x < y : (x + y) >> 64;
+    }
 }
 
 enum class bitwise_op
@@ -461,70 +326,6 @@ enum class bitwise_op
     bit_or,
     bit_xor
 };
-
-template <bitwise_op Op, size_t N>
-GINT_CONSTEXPR14 GINT_FORCE_INLINE void
-bitwise_limbs(uint64_t * GINT_RESTRICT dst, const uint64_t * GINT_RESTRICT lhs, const uint64_t * GINT_RESTRICT rhs) noexcept
-{
-    if (Op == bitwise_op::bit_and)
-        bit_and_limbs<N>(dst, lhs, rhs);
-    else if (Op == bitwise_op::bit_or)
-        bit_or_limbs<N>(dst, lhs, rhs);
-    else
-        bit_xor_limbs<N>(dst, lhs, rhs);
-}
-
-GINT_FORCE_INLINE void mul_limbs4_by_limb(uint64_t * GINT_RESTRICT res, const uint64_t * GINT_RESTRICT lhs, uint64_t rhs) noexcept
-{
-    using u128 = unsigned __int128;
-    u128 cur = u128(lhs[0]) * rhs;
-    res[0] = static_cast<uint64_t>(cur);
-    cur = u128(lhs[1]) * rhs + (cur >> 64);
-    res[1] = static_cast<uint64_t>(cur);
-    cur = u128(lhs[2]) * rhs + (cur >> 64);
-    res[2] = static_cast<uint64_t>(cur);
-    cur = u128(lhs[3]) * rhs + (cur >> 64);
-    res[3] = static_cast<uint64_t>(cur);
-}
-
-GINT_FORCE_INLINE void
-mul_limbs4_by_2limb(uint64_t * GINT_RESTRICT res, const uint64_t * GINT_RESTRICT lhs, uint64_t rhs0, uint64_t rhs1) noexcept
-{
-    using u128 = unsigned __int128;
-
-    const u128 p00 = u128(lhs[0]) * rhs0;
-    res[0] = static_cast<uint64_t>(p00);
-    u128 carry = p00 >> 64;
-
-    {
-        const u128 p10 = u128(lhs[1]) * rhs0;
-        const u128 p01 = u128(lhs[0]) * rhs1;
-        uint64_t c = 0;
-        uint64_t lo = addc64(static_cast<uint64_t>(carry), static_cast<uint64_t>(p10), c);
-        lo = addc64(lo, static_cast<uint64_t>(p01), c);
-        res[1] = lo;
-        carry = (carry >> 64) + (p10 >> 64) + (p01 >> 64) + c;
-    }
-
-    {
-        const u128 p20 = u128(lhs[2]) * rhs0;
-        const u128 p11 = u128(lhs[1]) * rhs1;
-        uint64_t c = 0;
-        uint64_t lo = addc64(static_cast<uint64_t>(carry), static_cast<uint64_t>(p20), c);
-        lo = addc64(lo, static_cast<uint64_t>(p11), c);
-        res[2] = lo;
-        carry = (carry >> 64) + (p20 >> 64) + (p11 >> 64) + c;
-    }
-
-    {
-        const u128 p30 = u128(lhs[3]) * rhs0;
-        const u128 p21 = u128(lhs[2]) * rhs1;
-        uint64_t c = 0;
-        uint64_t lo = addc64(static_cast<uint64_t>(carry), static_cast<uint64_t>(p30), c);
-        lo = addc64(lo, static_cast<uint64_t>(p21), c);
-        res[3] = lo;
-    }
-}
 
 // The fixed chain writes every limb and also permits dst == lhs.
 template <size_t L, bool Subtract>
@@ -541,603 +342,84 @@ GINT_CONSTEXPR14 GINT_FORCE_INLINE void scalar_add_sub_loop(uint64_t * dst, cons
 }
 
 template <size_t L, bool Subtract>
-GINT_FORCE_INLINE void scalar_add_sub_runtime(uint64_t * dst, const uint64_t * lhs, uint64_t rhs) noexcept
+GINT_FORCE_INLINE void scalar_add_sub_runtime(uint64_t * dst, const uint64_t * lhs, uint64_t rhs, uint64_t extend) noexcept
 {
-    scalar_add_sub_loop<L, Subtract>(dst, lhs, rhs);
-}
-
-#if GINT_ARCH_AARCH64 && GINT_ENABLE_AARCH64_LIMB_ASM
-// Early-clobber keeps LDP outputs separate from the source pointer and scalar input.
-
-template <>
-GINT_FORCE_INLINE void scalar_add_sub_runtime<4, false>(uint64_t * dst, const uint64_t * lhs, uint64_t rhs) noexcept
-{
-    __asm__("ldp  %0, %1, [%[src], #0]\n\t"
-            "ldp  %2, %3, [%[src], #16]\n\t"
-            "adds %0, %0, %[rhs]\n\t"
-            "adcs %1, %1, xzr\n\t"
-            "adcs %2, %2, xzr\n\t"
-            "adc  %3, %3, xzr\n\t"
-            : "=&r"(dst[0]), "=&r"(dst[1]), "=&r"(dst[2]), "=&r"(dst[3])
-            : [src] "r"(lhs), [rhs] "r"(rhs), "m"(*reinterpret_cast<const uint64_t(*)[4]>(lhs))
-            : "cc");
-}
-
-template <>
-GINT_FORCE_INLINE void scalar_add_sub_runtime<4, true>(uint64_t * dst, const uint64_t * lhs, uint64_t rhs) noexcept
-{
-    __asm__("ldp  %0, %1, [%[src], #0]\n\t"
-            "ldp  %2, %3, [%[src], #16]\n\t"
-            "subs %0, %0, %[rhs]\n\t"
-            "sbcs %1, %1, xzr\n\t"
-            "sbcs %2, %2, xzr\n\t"
-            "sbc  %3, %3, xzr\n\t"
-            : "=&r"(dst[0]), "=&r"(dst[1]), "=&r"(dst[2]), "=&r"(dst[3])
-            : [src] "r"(lhs), [rhs] "r"(rhs), "m"(*reinterpret_cast<const uint64_t(*)[4]>(lhs))
-            : "cc");
-}
-
-template <>
-GINT_FORCE_INLINE void scalar_add_sub_runtime<8, false>(uint64_t * dst, const uint64_t * lhs, uint64_t rhs) noexcept
-{
-    __asm__("ldp  %0, %1, [%[src], #0]\n\t"
-            "ldp  %2, %3, [%[src], #16]\n\t"
-            "ldp  %4, %5, [%[src], #32]\n\t"
-            "ldp  %6, %7, [%[src], #48]\n\t"
-            "adds %0, %0, %[rhs]\n\t"
-            "adcs %1, %1, xzr\n\t"
-            "adcs %2, %2, xzr\n\t"
-            "adcs %3, %3, xzr\n\t"
-            "adcs %4, %4, xzr\n\t"
-            "adcs %5, %5, xzr\n\t"
-            "adcs %6, %6, xzr\n\t"
-            "adc  %7, %7, xzr\n\t"
-            : "=&r"(dst[0]), "=&r"(dst[1]), "=&r"(dst[2]), "=&r"(dst[3]), "=&r"(dst[4]), "=&r"(dst[5]), "=&r"(dst[6]), "=&r"(dst[7])
-            : [src] "r"(lhs), [rhs] "r"(rhs), "m"(*reinterpret_cast<const uint64_t(*)[8]>(lhs))
-            : "cc");
-}
-
-template <>
-GINT_FORCE_INLINE void scalar_add_sub_runtime<8, true>(uint64_t * dst, const uint64_t * lhs, uint64_t rhs) noexcept
-{
-    __asm__("ldp  %0, %1, [%[src], #0]\n\t"
-            "ldp  %2, %3, [%[src], #16]\n\t"
-            "ldp  %4, %5, [%[src], #32]\n\t"
-            "ldp  %6, %7, [%[src], #48]\n\t"
-            "subs %0, %0, %[rhs]\n\t"
-            "sbcs %1, %1, xzr\n\t"
-            "sbcs %2, %2, xzr\n\t"
-            "sbcs %3, %3, xzr\n\t"
-            "sbcs %4, %4, xzr\n\t"
-            "sbcs %5, %5, xzr\n\t"
-            "sbcs %6, %6, xzr\n\t"
-            "sbc  %7, %7, xzr\n\t"
-            : "=&r"(dst[0]), "=&r"(dst[1]), "=&r"(dst[2]), "=&r"(dst[3]), "=&r"(dst[4]), "=&r"(dst[5]), "=&r"(dst[6]), "=&r"(dst[7])
-            : [src] "r"(lhs), [rhs] "r"(rhs), "m"(*reinterpret_cast<const uint64_t(*)[8]>(lhs))
-            : "cc");
-}
-
-template <>
-GINT_FORCE_INLINE void scalar_add_sub_runtime<16, false>(uint64_t * dst, const uint64_t * lhs, uint64_t rhs) noexcept
-{
-    __asm__("ldp  %0, %1, [%[src], #0]\n\t"
-            "ldp  %2, %3, [%[src], #16]\n\t"
-            "ldp  %4, %5, [%[src], #32]\n\t"
-            "ldp  %6, %7, [%[src], #48]\n\t"
-            "ldp  %8, %9, [%[src], #64]\n\t"
-            "ldp  %10, %11, [%[src], #80]\n\t"
-            "ldp  %12, %13, [%[src], #96]\n\t"
-            "ldp  %14, %15, [%[src], #112]\n\t"
-            "adds %0, %0, %[rhs]\n\t"
-            "adcs %1, %1, xzr\n\t"
-            "adcs %2, %2, xzr\n\t"
-            "adcs %3, %3, xzr\n\t"
-            "adcs %4, %4, xzr\n\t"
-            "adcs %5, %5, xzr\n\t"
-            "adcs %6, %6, xzr\n\t"
-            "adcs %7, %7, xzr\n\t"
-            "adcs %8, %8, xzr\n\t"
-            "adcs %9, %9, xzr\n\t"
-            "adcs %10, %10, xzr\n\t"
-            "adcs %11, %11, xzr\n\t"
-            "adcs %12, %12, xzr\n\t"
-            "adcs %13, %13, xzr\n\t"
-            "adcs %14, %14, xzr\n\t"
-            "adc  %15, %15, xzr\n\t"
-            : "=&r"(dst[0]),
-              "=&r"(dst[1]),
-              "=&r"(dst[2]),
-              "=&r"(dst[3]),
-              "=&r"(dst[4]),
-              "=&r"(dst[5]),
-              "=&r"(dst[6]),
-              "=&r"(dst[7]),
-              "=&r"(dst[8]),
-              "=&r"(dst[9]),
-              "=&r"(dst[10]),
-              "=&r"(dst[11]),
-              "=&r"(dst[12]),
-              "=&r"(dst[13]),
-              "=&r"(dst[14]),
-              "=&r"(dst[15])
-            : [src] "r"(lhs), [rhs] "r"(rhs), "m"(*reinterpret_cast<const uint64_t(*)[16]>(lhs))
-            : "cc");
-}
-
-template <>
-GINT_FORCE_INLINE void scalar_add_sub_runtime<16, true>(uint64_t * dst, const uint64_t * lhs, uint64_t rhs) noexcept
-{
-    __asm__("ldp  %0, %1, [%[src], #0]\n\t"
-            "ldp  %2, %3, [%[src], #16]\n\t"
-            "ldp  %4, %5, [%[src], #32]\n\t"
-            "ldp  %6, %7, [%[src], #48]\n\t"
-            "ldp  %8, %9, [%[src], #64]\n\t"
-            "ldp  %10, %11, [%[src], #80]\n\t"
-            "ldp  %12, %13, [%[src], #96]\n\t"
-            "ldp  %14, %15, [%[src], #112]\n\t"
-            "subs %0, %0, %[rhs]\n\t"
-            "sbcs %1, %1, xzr\n\t"
-            "sbcs %2, %2, xzr\n\t"
-            "sbcs %3, %3, xzr\n\t"
-            "sbcs %4, %4, xzr\n\t"
-            "sbcs %5, %5, xzr\n\t"
-            "sbcs %6, %6, xzr\n\t"
-            "sbcs %7, %7, xzr\n\t"
-            "sbcs %8, %8, xzr\n\t"
-            "sbcs %9, %9, xzr\n\t"
-            "sbcs %10, %10, xzr\n\t"
-            "sbcs %11, %11, xzr\n\t"
-            "sbcs %12, %12, xzr\n\t"
-            "sbcs %13, %13, xzr\n\t"
-            "sbcs %14, %14, xzr\n\t"
-            "sbc  %15, %15, xzr\n\t"
-            : "=&r"(dst[0]),
-              "=&r"(dst[1]),
-              "=&r"(dst[2]),
-              "=&r"(dst[3]),
-              "=&r"(dst[4]),
-              "=&r"(dst[5]),
-              "=&r"(dst[6]),
-              "=&r"(dst[7]),
-              "=&r"(dst[8]),
-              "=&r"(dst[9]),
-              "=&r"(dst[10]),
-              "=&r"(dst[11]),
-              "=&r"(dst[12]),
-              "=&r"(dst[13]),
-              "=&r"(dst[14]),
-              "=&r"(dst[15])
-            : [src] "r"(lhs), [rhs] "r"(rhs), "m"(*reinterpret_cast<const uint64_t(*)[16]>(lhs))
-            : "cc");
-}
-
-#elif GINT_DETAIL_X86_64_GCC && !GINT_DETAIL_CLANG_FRONTEND && __GNUC__ >= 5
-template <>
-GINT_FORCE_INLINE void scalar_add_sub_runtime<4, false>(uint64_t * dst, const uint64_t * lhs, uint64_t rhs) noexcept
-{
-    uint64_t words[4] = {lhs[0], lhs[1], lhs[2], lhs[3]};
-    __asm__("{addq %[rhs], %0|add %0, %[rhs]}\n\t"
-            "{adcq $0, %1|adc %1, 0}\n\t"
-            "{adcq $0, %2|adc %2, 0}\n\t"
-            "{adcq $0, %3|adc %3, 0}\n\t"
-            : "+&r"(words[0]), "+&r"(words[1]), "+&r"(words[2]), "+&r"(words[3])
-            : [rhs] "r"(rhs)
-            : "cc");
-    __builtin_memcpy(dst, words, sizeof(words));
-}
-
-template <>
-GINT_FORCE_INLINE void scalar_add_sub_runtime<4, true>(uint64_t * dst, const uint64_t * lhs, uint64_t rhs) noexcept
-{
-    uint64_t words[4] = {lhs[0], lhs[1], lhs[2], lhs[3]};
-    __asm__("{subq %[rhs], %0|sub %0, %[rhs]}\n\t"
-            "{sbbq $0, %1|sbb %1, 0}\n\t"
-            "{sbbq $0, %2|sbb %2, 0}\n\t"
-            "{sbbq $0, %3|sbb %3, 0}\n\t"
-            : "+&r"(words[0]), "+&r"(words[1]), "+&r"(words[2]), "+&r"(words[3])
-            : [rhs] "r"(rhs)
-            : "cc");
-    __builtin_memcpy(dst, words, sizeof(words));
-}
-
-template <>
-GINT_FORCE_INLINE void scalar_add_sub_runtime<8, false>(uint64_t * dst, const uint64_t * lhs, uint64_t rhs) noexcept
-{
-    uint64_t words[8] = {lhs[0], lhs[1], lhs[2], lhs[3], lhs[4], lhs[5], lhs[6], lhs[7]};
-    __asm__("{addq %[rhs], %0|add %0, %[rhs]}\n\t"
-            "{adcq $0, %1|adc %1, 0}\n\t"
-            "{adcq $0, %2|adc %2, 0}\n\t"
-            "{adcq $0, %3|adc %3, 0}\n\t"
-            "{adcq $0, %4|adc %4, 0}\n\t"
-            "{adcq $0, %5|adc %5, 0}\n\t"
-            "{adcq $0, %6|adc %6, 0}\n\t"
-            "{adcq $0, %7|adc %7, 0}\n\t"
-            : "+&r"(words[0]),
-              "+&r"(words[1]),
-              "+&r"(words[2]),
-              "+&r"(words[3]),
-              "+&r"(words[4]),
-              "+&r"(words[5]),
-              "+&r"(words[6]),
-              "+&r"(words[7])
-            : [rhs] "r"(rhs)
-            : "cc");
-    __builtin_memcpy(dst, words, sizeof(words));
-}
-
-template <>
-GINT_FORCE_INLINE void scalar_add_sub_runtime<8, true>(uint64_t * dst, const uint64_t * lhs, uint64_t rhs) noexcept
-{
-    uint64_t words[8] = {lhs[0], lhs[1], lhs[2], lhs[3], lhs[4], lhs[5], lhs[6], lhs[7]};
-    __asm__("{subq %[rhs], %0|sub %0, %[rhs]}\n\t"
-            "{sbbq $0, %1|sbb %1, 0}\n\t"
-            "{sbbq $0, %2|sbb %2, 0}\n\t"
-            "{sbbq $0, %3|sbb %3, 0}\n\t"
-            "{sbbq $0, %4|sbb %4, 0}\n\t"
-            "{sbbq $0, %5|sbb %5, 0}\n\t"
-            "{sbbq $0, %6|sbb %6, 0}\n\t"
-            "{sbbq $0, %7|sbb %7, 0}\n\t"
-            : "+&r"(words[0]),
-              "+&r"(words[1]),
-              "+&r"(words[2]),
-              "+&r"(words[3]),
-              "+&r"(words[4]),
-              "+&r"(words[5]),
-              "+&r"(words[6]),
-              "+&r"(words[7])
-            : [rhs] "r"(rhs)
-            : "cc");
-    __builtin_memcpy(dst, words, sizeof(words));
-}
-
-// Split into two eight-limb chains to fit in GPRs. SETC saves CF as 0 or 1.
-// Adding 255 with ADDB restores CF for the second ADC or SBB chain.
-
-template <>
-GINT_FORCE_INLINE void scalar_add_sub_runtime<16, false>(uint64_t * dst, const uint64_t * lhs, uint64_t rhs) noexcept
-{
-    uint8_t carry;
-    uint64_t words[8] = {lhs[0], lhs[1], lhs[2], lhs[3], lhs[4], lhs[5], lhs[6], lhs[7]};
-    __asm__("{addq %[rhs], %0|add %0, %[rhs]}\n\t"
-            "{adcq $0, %1|adc %1, 0}\n\t"
-            "{adcq $0, %2|adc %2, 0}\n\t"
-            "{adcq $0, %3|adc %3, 0}\n\t"
-            "{adcq $0, %4|adc %4, 0}\n\t"
-            "{adcq $0, %5|adc %5, 0}\n\t"
-            "{adcq $0, %6|adc %6, 0}\n\t"
-            "{adcq $0, %7|adc %7, 0}\n\t"
-            "setc %[carry]"
-            : "+&r"(words[0]),
-              "+&r"(words[1]),
-              "+&r"(words[2]),
-              "+&r"(words[3]),
-              "+&r"(words[4]),
-              "+&r"(words[5]),
-              "+&r"(words[6]),
-              "+&r"(words[7]),
-              [carry] "=q"(carry)
-            : [rhs] "r"(rhs)
-            : "cc");
-    __builtin_memcpy(dst, words, sizeof(words));
-
-    uint64_t upper[8] = {lhs[8], lhs[9], lhs[10], lhs[11], lhs[12], lhs[13], lhs[14], lhs[15]};
-    __asm__("{addb $-1, %[carry]|add %[carry], -1}\n\t"
-            "{adcq $0, %0|adc %0, 0}\n\t"
-            "{adcq $0, %1|adc %1, 0}\n\t"
-            "{adcq $0, %2|adc %2, 0}\n\t"
-            "{adcq $0, %3|adc %3, 0}\n\t"
-            "{adcq $0, %4|adc %4, 0}\n\t"
-            "{adcq $0, %5|adc %5, 0}\n\t"
-            "{adcq $0, %6|adc %6, 0}\n\t"
-            "{adcq $0, %7|adc %7, 0}\n\t"
-            : "+&r"(upper[0]),
-              "+&r"(upper[1]),
-              "+&r"(upper[2]),
-              "+&r"(upper[3]),
-              "+&r"(upper[4]),
-              "+&r"(upper[5]),
-              "+&r"(upper[6]),
-              "+&r"(upper[7]),
-              [carry] "+&q"(carry)
-            :
-            : "cc");
-    __builtin_memcpy(dst + 8, upper, sizeof(upper));
-}
-
-template <>
-GINT_FORCE_INLINE void scalar_add_sub_runtime<16, true>(uint64_t * dst, const uint64_t * lhs, uint64_t rhs) noexcept
-{
-    uint8_t carry;
-    uint64_t words[8] = {lhs[0], lhs[1], lhs[2], lhs[3], lhs[4], lhs[5], lhs[6], lhs[7]};
-    __asm__("{subq %[rhs], %0|sub %0, %[rhs]}\n\t"
-            "{sbbq $0, %1|sbb %1, 0}\n\t"
-            "{sbbq $0, %2|sbb %2, 0}\n\t"
-            "{sbbq $0, %3|sbb %3, 0}\n\t"
-            "{sbbq $0, %4|sbb %4, 0}\n\t"
-            "{sbbq $0, %5|sbb %5, 0}\n\t"
-            "{sbbq $0, %6|sbb %6, 0}\n\t"
-            "{sbbq $0, %7|sbb %7, 0}\n\t"
-            "setc %[carry]"
-            : "+&r"(words[0]),
-              "+&r"(words[1]),
-              "+&r"(words[2]),
-              "+&r"(words[3]),
-              "+&r"(words[4]),
-              "+&r"(words[5]),
-              "+&r"(words[6]),
-              "+&r"(words[7]),
-              [carry] "=q"(carry)
-            : [rhs] "r"(rhs)
-            : "cc");
-    __builtin_memcpy(dst, words, sizeof(words));
-
-    uint64_t upper[8] = {lhs[8], lhs[9], lhs[10], lhs[11], lhs[12], lhs[13], lhs[14], lhs[15]};
-    __asm__("{addb $-1, %[carry]|add %[carry], -1}\n\t"
-            "{sbbq $0, %0|sbb %0, 0}\n\t"
-            "{sbbq $0, %1|sbb %1, 0}\n\t"
-            "{sbbq $0, %2|sbb %2, 0}\n\t"
-            "{sbbq $0, %3|sbb %3, 0}\n\t"
-            "{sbbq $0, %4|sbb %4, 0}\n\t"
-            "{sbbq $0, %5|sbb %5, 0}\n\t"
-            "{sbbq $0, %6|sbb %6, 0}\n\t"
-            "{sbbq $0, %7|sbb %7, 0}\n\t"
-            : "+&r"(upper[0]),
-              "+&r"(upper[1]),
-              "+&r"(upper[2]),
-              "+&r"(upper[3]),
-              "+&r"(upper[4]),
-              "+&r"(upper[5]),
-              "+&r"(upper[6]),
-              "+&r"(upper[7]),
-              [carry] "+&q"(carry)
-            :
-            : "cc");
-    __builtin_memcpy(dst + 8, upper, sizeof(upper));
-}
-#endif
-
-GINT_FORCE_INLINE
-bool mul_limbs4_try_small_operand(
-    uint64_t * GINT_RESTRICT res, const uint64_t * GINT_RESTRICT lhs, const uint64_t * GINT_RESTRICT rhs) noexcept
-{
-#if GINT_GCC_TUNED_PATHS && !GINT_ARCH_X86_64
-    using u128 = unsigned __int128;
-    if ((rhs[1] | rhs[2] | rhs[3]) == 0)
+#if (GINT_ARCH_AARCH64 && GINT_ENABLE_AARCH64_LIMB_ASM) || GINT_DETAIL_X86_64_FLAG_OUTPUTS
+    if (L >= 4)
     {
-        if ((lhs[1] | lhs[2] | lhs[3]) == 0)
-        {
-            u128 p = u128(lhs[0]) * rhs[0];
-            res[0] = static_cast<uint64_t>(p);
-            res[1] = static_cast<uint64_t>(p >> 64);
-            res[2] = 0;
-            res[3] = 0;
-        }
+        uint64_t x0 = lhs[0], x1 = lhs[1], x2 = lhs[2], x3 = lhs[3];
+#    if GINT_ARCH_AARCH64
+        // Independent inputs let the compiler reuse the original value
+        // after a non-mutating operation without copying it first.
+        uint64_t carry;
+        if (!Subtract)
+            __asm__("adds %0, %[a0], %[rhs]\n\t"
+                    "adcs %1, %[a1], %x[extend]\n\t"
+                    "adcs %2, %[a2], %x[extend]\n\t"
+                    "adcs %3, %[a3], %x[extend]\n\t"
+                    "cset %[carry], cs"
+                    : "=&r"(x0), "=&r"(x1), "=&r"(x2), "=&r"(x3), [carry] "=r"(carry)
+                    : [a0] "r"(x0), [a1] "r"(x1), [a2] "r"(x2), [a3] "r"(x3), [extend] "rZ"(extend), [rhs] "r"(rhs)
+                    : "cc");
         else
+            __asm__("subs %0, %[a0], %[rhs]\n\t"
+                    "sbcs %1, %[a1], %x[extend]\n\t"
+                    "sbcs %2, %[a2], %x[extend]\n\t"
+                    "sbcs %3, %[a3], %x[extend]\n\t"
+                    "cset %[carry], cc"
+                    : "=&r"(x0), "=&r"(x1), "=&r"(x2), "=&r"(x3), [carry] "=r"(carry)
+                    : [a0] "r"(x0), [a1] "r"(x1), [a2] "r"(x2), [a3] "r"(x3), [extend] "rZ"(extend), [rhs] "r"(rhs)
+                    : "cc");
+
+#    else
+        unsigned char carry;
+        if (!Subtract)
+            __asm__("{addq %[rhs], %0|add %0, %[rhs]}\n\t"
+                    "{adcq %[extend], %1|adc %1, %[extend]}\n\t"
+                    "{adcq %[extend], %2|adc %2, %[extend]}\n\t"
+                    "{adcq %[extend], %3|adc %3, %[extend]}"
+                    : "+&r"(x0), "+&r"(x1), "+&r"(x2), "+&r"(x3), [carry] "=@ccc"(carry)
+                    : [rhs] "r"(rhs), [extend] "re"(extend)
+                    : "cc");
+        else
+            __asm__("{subq %[rhs], %0|sub %0, %[rhs]}\n\t"
+                    "{sbbq %[extend], %1|sbb %1, %[extend]}\n\t"
+                    "{sbbq %[extend], %2|sbb %2, %[extend]}\n\t"
+                    "{sbbq %[extend], %3|sbb %3, %[extend]}"
+                    : "+&r"(x0), "+&r"(x1), "+&r"(x2), "+&r"(x3), [carry] "=@ccc"(carry)
+                    : [rhs] "r"(rhs), [extend] "re"(extend)
+                    : "cc");
+#    endif
+        dst[0] = x0;
+        dst[1] = x1;
+        dst[2] = x2;
+        dst[3] = x3;
+        if (L > 4)
         {
-            mul_limbs4_by_limb(res, lhs, rhs[0]);
+            // An unsigned block propagates 0 or 1. A negative addend
+            // propagates -1 or 0 and keeps its sign extension only for -1.
+            rhs = extend + carry;
+            extend &= rhs;
+            scalar_add_sub_runtime<(L > 4 ? L - 4 : 4), Subtract>(dst + 4, lhs + 4, rhs, extend);
         }
-        return true;
-    }
-    if ((lhs[1] | lhs[2] | lhs[3]) == 0)
-    {
-        mul_limbs4_by_limb(res, rhs, lhs[0]);
-        return true;
-    }
-    if ((lhs[2] | lhs[3] | rhs[2] | rhs[3]) == 0)
-    {
-        const u128 a0 = lhs[0];
-        const u128 a1 = lhs[1];
-        const u128 b0 = rhs[0];
-        const u128 b1 = rhs[1];
-
-        u128 p00 = a0 * b0;
-        u128 p01 = a0 * b1;
-        u128 p10 = a1 * b0;
-        u128 p11 = a1 * b1;
-
-        res[0] = static_cast<uint64_t>(p00);
-        u128 sum = (p00 >> 64) + static_cast<uint64_t>(p01) + static_cast<uint64_t>(p10);
-        res[1] = static_cast<uint64_t>(sum);
-        u128 carry = sum >> 64;
-
-        u128 high = p11;
-        high += (p01 >> 64);
-        high += (p10 >> 64);
-        high += carry;
-
-        res[2] = static_cast<uint64_t>(high);
-        res[3] = static_cast<uint64_t>(high >> 64);
-        return true;
-    }
-#else
-    (void)res;
-    (void)lhs;
-    (void)rhs;
-#endif
-    return false;
-}
-
-#if GINT_DETAIL_X86_64_GCC
-inline GINT_NOINLINE GINT_COLD void mul_limbs4_u64(uint64_t * GINT_RESTRICT res, uint64_t lhs, uint64_t rhs) noexcept
-{
-    const unsigned __int128 p = static_cast<unsigned __int128>(lhs) * rhs;
-    res[0] = static_cast<uint64_t>(p);
-    res[1] = static_cast<uint64_t>(p >> 64);
-    res[2] = 0;
-    res[3] = 0;
-}
-#endif
-
-// Perform fixed-width multiplication using the generic schoolbook method.
-// Only the low L limbs are retained.
-template <size_t L>
-GINT_FORCE_INLINE void mul_limbs(uint64_t * res, const uint64_t * lhs, const uint64_t * rhs) noexcept
-{
-    // Generic O(n^2) schoolbook multiplication.
-    for (size_t i = 0; i < L; ++i)
-    {
-        unsigned __int128 carry = 0;
-        for (size_t j = 0; j + i < L; ++j)
-        {
-            unsigned __int128 cur = static_cast<unsigned __int128>(res[i + j]) + static_cast<unsigned __int128>(lhs[i]) * rhs[j] + carry;
-            res[i + j] = static_cast<uint64_t>(cur);
-            carry = cur >> 64;
-        }
-    }
-}
-
-GINT_FORCE_INLINE void
-mul_limbs4_general(uint64_t * GINT_RESTRICT res, const uint64_t * GINT_RESTRICT lhs, const uint64_t * GINT_RESTRICT rhs) noexcept
-{
-    using u128 = unsigned __int128;
-#if GINT_ARCH_X86_64
-    const u128 a01 = (u128(lhs[1]) << 64) | lhs[0];
-    const u128 a23 = (u128(lhs[3]) << 64) | lhs[2];
-    const u128 a0 = lhs[0];
-    const u128 a1 = lhs[1];
-
-    const u128 b01 = (u128(rhs[1]) << 64) | rhs[0];
-    const u128 b23 = (u128(rhs[3]) << 64) | rhs[2];
-    const uint64_t b0 = rhs[0];
-    const uint64_t b1 = rhs[1];
-
-    u128 r23 = a23 * b01 + a01 * b23 + a1 * b1;
-    const u128 r01 = a0 * b0;
-    u128 r12 = (r01 >> 64) + (r23 << 64);
-    u128 r12_x = a1 * b0;
-
-    res[0] = static_cast<uint64_t>(r01);
-    res[3] = static_cast<uint64_t>(r23 >> 64);
-
-    const u128 r12_y = a0 * b1;
-    r12_x += r12_y;
-    if (r12_x < r12_y)
-        ++res[3];
-
-    r12 += r12_x;
-    if (r12 < r12_x)
-        ++res[3];
-
-    res[1] = static_cast<uint64_t>(r12);
-    res[2] = static_cast<uint64_t>(r12 >> 64);
-#else
-    const uint64_t a0 = lhs[0], a1 = lhs[1], a2 = lhs[2], a3 = lhs[3];
-    const uint64_t b0 = rhs[0], b1 = rhs[1], b2 = rhs[2], b3 = rhs[3];
-
-    u128 carry = 0;
-
-    {
-        u128 p00 = u128(a0) * b0;
-        u128 lo_acc = u128(static_cast<uint64_t>(carry)) + static_cast<uint64_t>(p00);
-        uint64_t lo = static_cast<uint64_t>(lo_acc);
-        u128 hi_acc = (carry >> 64) + (p00 >> 64) + (lo_acc >> 64);
-        res[0] = lo;
-        carry = hi_acc;
-    }
-
-    {
-        u128 p01 = u128(a0) * b1;
-        u128 p10 = u128(a1) * b0;
-        uint64_t c = 0;
-        uint64_t lo = detail::addc64(static_cast<uint64_t>(carry), static_cast<uint64_t>(p01), c);
-        lo = detail::addc64(lo, static_cast<uint64_t>(p10), c);
-        u128 hi_acc = (carry >> 64) + (p01 >> 64) + (p10 >> 64) + c;
-        res[1] = lo;
-        carry = hi_acc;
-    }
-
-    {
-        u128 p02 = u128(a0) * b2;
-        u128 p11 = u128(a1) * b1;
-        u128 p20 = u128(a2) * b0;
-        uint64_t c = 0;
-        uint64_t lo = detail::addc64(static_cast<uint64_t>(carry), static_cast<uint64_t>(p02), c);
-        lo = detail::addc64(lo, static_cast<uint64_t>(p11), c);
-        lo = detail::addc64(lo, static_cast<uint64_t>(p20), c);
-        u128 hi_acc = (carry >> 64) + (p02 >> 64) + (p11 >> 64) + (p20 >> 64) + c;
-        res[2] = lo;
-        carry = hi_acc;
-    }
-
-    {
-        u128 p03 = u128(a0) * b3;
-        u128 p12 = u128(a1) * b2;
-        u128 p21 = u128(a2) * b1;
-        u128 p30 = u128(a3) * b0;
-        u128 lo_add = u128(static_cast<uint64_t>(p03)) + static_cast<uint64_t>(p12);
-        lo_add += static_cast<uint64_t>(p21);
-        lo_add += static_cast<uint64_t>(p30);
-        u128 lo_acc = u128(static_cast<uint64_t>(carry)) + lo_add;
-        res[3] = static_cast<uint64_t>(lo_acc);
-    }
-#endif
-}
-
-template <>
-GINT_FORCE_INLINE void
-mul_limbs<4>(uint64_t * GINT_RESTRICT res, const uint64_t * GINT_RESTRICT lhs, const uint64_t * GINT_RESTRICT rhs) noexcept
-{
-#if GINT_DETAIL_X86_64_GCC
-    if (GINT_LIKELY((lhs[3] | rhs[3]) == 0 && (lhs[2] | rhs[2] | lhs[1] | rhs[1]) == 0))
-    {
-        mul_limbs4_u64(res, lhs[0], rhs[0]);
         return;
     }
 #endif
-#if GINT_GCC_TUNED_PATHS && !GINT_ARCH_X86_64
-    const bool lhs_above_128 = (lhs[2] | lhs[3]) != 0;
-    const bool rhs_above_128 = (rhs[2] | rhs[3]) != 0;
-    if (GINT_LIKELY(lhs_above_128 && rhs_above_128))
-    {
-        mul_limbs4_general(res, lhs, rhs);
-        return;
-    }
-    if (mul_limbs4_try_small_operand(res, lhs, rhs))
-        return;
-#endif
-    mul_limbs4_general(res, lhs, rhs);
+    if (extend)
+        scalar_add_sub_loop<L, !Subtract>(dst, lhs, -rhs);
+    else
+        scalar_add_sub_loop<L, Subtract>(dst, lhs, rhs);
 }
 
 template <size_t L>
-GINT_NOINLINE bool
-mul_try_single_limb_operand(uint64_t * GINT_RESTRICT res, const uint64_t * GINT_RESTRICT lhs, const uint64_t * GINT_RESTRICT rhs) noexcept;
-
-template <size_t L>
-GINT_FORCE_INLINE void
-mul_limbs_schoolbook_result(uint64_t * GINT_RESTRICT res, const uint64_t * GINT_RESTRICT lhs, const uint64_t * GINT_RESTRICT rhs) noexcept
+GINT_FORCE_INLINE bool fits_u128(const uint64_t * data) noexcept
 {
-    for (size_t i = 0; i < L; ++i)
-        res[i] = 0;
-    mul_limbs<L>(res, lhs, rhs);
-}
-
-template <size_t L>
-GINT_FORCE_INLINE void
-mul_limbs_result(uint64_t * GINT_RESTRICT res, const uint64_t * GINT_RESTRICT lhs, const uint64_t * GINT_RESTRICT rhs) noexcept
-{
-#if !GINT_DETAIL_X86_64_GCC
-    if (L > 4 && GINT_UNLIKELY(lhs[L - 1] == 0 || rhs[L - 1] == 0) && mul_try_single_limb_operand<L>(res, lhs, rhs))
-        return;
-#endif
-    mul_limbs_schoolbook_result<L>(res, lhs, rhs);
-}
-
-template <>
-GINT_FORCE_INLINE void
-mul_limbs_result<4>(uint64_t * GINT_RESTRICT res, const uint64_t * GINT_RESTRICT lhs, const uint64_t * GINT_RESTRICT rhs) noexcept
-{
-    mul_limbs<4>(res, lhs, rhs);
-}
-
-template <size_t L>
-GINT_FORCE_INLINE bool limbs_zero_above(const uint64_t * data, size_t first) noexcept
-{
-    if (data[L - 1] != 0)
+    if (L > 2 && data[L - 1] != 0)
         return false;
-    for (size_t i = first; i < L; ++i)
-        if (data[i] != 0)
-            return false;
-    return true;
+    uint64_t upper = 0;
+    for (size_t i = 2; i + 1 < L; ++i)
+        upper |= data[i];
+    return !upper;
 }
 
 template <size_t L>
@@ -1152,87 +434,98 @@ GINT_FORCE_INLINE void mul_single_limb_product(uint64_t * res, uint64_t lhs, uin
 }
 
 template <size_t L>
-GINT_FORCE_INLINE void mul_limbs_by_limb_result(uint64_t * GINT_RESTRICT res, const uint64_t * GINT_RESTRICT lhs, uint64_t rhs) noexcept
+GINT_FORCE_INLINE void
+mul_limbs_by_limb_result(uint64_t * res, const uint64_t * lhs, uint64_t rhs, uint64_t mask = 0, uint64_t carry = 0) noexcept
 {
-    unsigned __int128 carry = 0;
+    using u128 = unsigned __int128;
     for (size_t i = 0; i < L; ++i)
     {
-        unsigned __int128 cur = static_cast<unsigned __int128>(lhs[i]) * rhs + carry;
+        const u128 cur = u128(lhs[i] ^ mask) * rhs + carry;
         res[i] = static_cast<uint64_t>(cur);
-        carry = cur >> 64;
+        carry = uint64_t(cur >> 64);
     }
 }
 
-template <size_t L>
-GINT_NOINLINE bool
-mul_try_single_limb_operand(uint64_t * GINT_RESTRICT res, const uint64_t * GINT_RESTRICT lhs, const uint64_t * GINT_RESTRICT rhs) noexcept
+template <size_t L, size_t N = L>
+GINT_FORCE_INLINE void
+mul_rows(uint64_t * GINT_RESTRICT res, const uint64_t * GINT_RESTRICT lhs, const uint64_t * GINT_RESTRICT rhs) noexcept
 {
-    if (GINT_UNLIKELY((lhs[L - 1] | rhs[L - 1]) == 0))
+    using u128 = unsigned __int128;
+    mul_limbs_by_limb_result<L>(res, rhs, lhs[0]);
+    for (size_t i = 1; i < N; ++i)
     {
-        uint64_t high_or = 0;
-        for (size_t i = 1; i < L; ++i)
-            high_or |= lhs[i] | rhs[i];
-        if (high_or == 0)
+        u128 carry = 0;
+        for (size_t j = 0; i + j < L; ++j)
         {
-            mul_single_limb_product<L>(res, lhs[0], rhs[0]);
-            return true;
+            const u128 product = u128(lhs[i]) * rhs[j] + res[i + j] + carry;
+            res[i + j] = uint64_t(product);
+            carry = product >> 64;
         }
     }
-    if (limbs_zero_above<L>(rhs, 1))
-    {
-        if (limbs_zero_above<L>(lhs, 1))
-            mul_single_limb_product<L>(res, lhs[0], rhs[0]);
-        else
-            mul_limbs_by_limb_result<L>(res, lhs, rhs[0]);
-        return true;
-    }
-    if (limbs_zero_above<L>(lhs, 1))
-    {
-        mul_limbs_by_limb_result<L>(res, rhs, lhs[0]);
-        return true;
-    }
-    return false;
 }
 
 template <size_t L>
-inline void mul_limb(uint64_t * lhs, uint64_t rhs) noexcept
+GINT_FORCE_INLINE void
+mul_limbs_result(uint64_t * GINT_RESTRICT res, const uint64_t * GINT_RESTRICT lhs, const uint64_t * GINT_RESTRICT rhs) noexcept
 {
-    unsigned __int128 carry = 0;
-    for (size_t i = 0; i < L; ++i)
+    if (GINT_UNLIKELY(!lhs[L - 1] || !rhs[L - 1]))
     {
-        unsigned __int128 cur = static_cast<unsigned __int128>(lhs[i]) * rhs + carry;
-        lhs[i] = static_cast<uint64_t>(cur);
-        carry = cur >> 64;
+        const bool short_lhs = fits_u128<L>(lhs);
+        const bool short_rhs = fits_u128<L>(rhs);
+        if (short_lhs && short_rhs)
+        {
+            using u128 = unsigned __int128;
+            if (!(lhs[1] | rhs[1]))
+                return mul_single_limb_product<L>(res, lhs[0], rhs[0]);
+            const u128 a = (u128(lhs[1]) << 64) | lhs[0];
+            const u128 b = (u128(rhs[1]) << 64) | rhs[0];
+            store_u128(res + 2, mulhi_u128(a, b, res));
+            for (size_t i = 4; i < L; ++i)
+                res[i] = 0;
+            return;
+        }
+        if (short_rhs)
+            return !rhs[1] ? mul_limbs_by_limb_result<L>(res, lhs, rhs[0]) : mul_rows<L, 2>(res, rhs, lhs);
+        if (short_lhs)
+            return !lhs[1] ? mul_limbs_by_limb_result<L>(res, rhs, lhs[0]) : mul_rows<L, 2>(res, lhs, rhs);
     }
+    mul_rows<L>(res, lhs, rhs);
 }
-
-#if GINT_DETAIL_AARCH64_CLANG_CARRY_BUILTINS
-GINT_FORCE_INLINE void mul_limbs4_by_u64_in_place(uint64_t * lhs, uint64_t rhs) noexcept
-{
-    using u128 = unsigned __int128;
-    const u128 p0 = u128(lhs[0]) * rhs;
-    const u128 p1 = u128(lhs[1]) * rhs;
-    const u128 p2 = u128(lhs[2]) * rhs;
-    // Add the aligned product halves with a single carry chain.
-    const uint64_t low[] = {static_cast<uint64_t>(p1), static_cast<uint64_t>(p2), lhs[3] * rhs};
-    const uint64_t high[] = {static_cast<uint64_t>(p0 >> 64), static_cast<uint64_t>(p1 >> 64), static_cast<uint64_t>(p2 >> 64)};
-    lhs[0] = static_cast<uint64_t>(p0);
-    add_limbs_copy_runtime<3>(lhs + 1, low, high);
-}
-#endif
 
 template <>
-GINT_FORCE_INLINE void mul_limb<4>(uint64_t * lhs, uint64_t rhs) noexcept
+GINT_FORCE_INLINE void mul_limbs_result<1>(uint64_t * res, const uint64_t * lhs, const uint64_t * rhs) noexcept
+{
+    res[0] = lhs[0] * rhs[0];
+}
+
+template <>
+GINT_FORCE_INLINE void
+mul_limbs_result<4>(uint64_t * GINT_RESTRICT res, const uint64_t * GINT_RESTRICT lhs, const uint64_t * GINT_RESTRICT rhs) noexcept
 {
     using u128 = unsigned __int128;
-    u128 cur = u128(lhs[0]) * rhs;
-    lhs[0] = static_cast<uint64_t>(cur);
-    cur = u128(lhs[1]) * rhs + (cur >> 64);
-    lhs[1] = static_cast<uint64_t>(cur);
-    cur = u128(lhs[2]) * rhs + (cur >> 64);
-    lhs[2] = static_cast<uint64_t>(cur);
-    cur = u128(lhs[3]) * rhs + (cur >> 64);
-    lhs[3] = static_cast<uint64_t>(cur);
+    if (GINT_DETAIL_X86_64_GCC && GINT_UNLIKELY(!((lhs[1] | rhs[1]) | (lhs[2] | rhs[2]) | (lhs[3] | rhs[3]))))
+        return mul_single_limb_product<4>(res, lhs[0], rhs[0]);
+    const u128 a = (u128(lhs[1]) << 64) | lhs[0];
+    const u128 b = (u128(rhs[1]) << 64) | rhs[0];
+    const u128 ah = (u128(lhs[3]) << 64) | lhs[2];
+    const u128 bh = (u128(rhs[3]) << 64) | rhs[2];
+    u128 upper = 0;
+    if (!GINT_DETAIL_AARCH64_GCC || GINT_LIKELY(bh != 0))
+    {
+        if (GINT_UNLIKELY(GINT_DETAIL_AARCH64_GCC && !(lhs[1] | lhs[2] | lhs[3])))
+            return mul_limbs_by_limb_result<4>(res, rhs, lhs[0]);
+        upper = ah * b + a * bh;
+    }
+    else if (!ah)
+    {
+        if (!(lhs[1] | rhs[1]))
+            return mul_single_limb_product<4>(res, lhs[0], rhs[0]);
+    }
+    else if (!rhs[1])
+        return mul_limbs_by_limb_result<4>(res, lhs, rhs[0]);
+    else
+        upper = ah * b;
+    store_u128(res + 2, mulhi_u128(a, b, res, upper));
 }
 
 } // namespace detail

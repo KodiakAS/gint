@@ -141,6 +141,14 @@ TEST(WideIntegerStream, Formats1024BitDecimalChunks)
         EXPECT_LT(remainder, chunk);
         EXPECT_EQ(quotient, input / chunk);
         EXPECT_EQ(quotient * chunk + remainder, input);
+
+        UInt in_place(input);
+        using Division = gint::detail::division_ops<1024, unsigned>;
+        EXPECT_EQ(Division::div_mod_small_constant<chunk>(in_place, in_place), remainder);
+        EXPECT_EQ(in_place, quotient);
+        in_place = input;
+        EXPECT_EQ(Division::div_mod_small_constant<16>(in_place, in_place), static_cast<uint64_t>(input) & 15u);
+        EXPECT_EQ(in_place, input >> 4);
     }
 }
 

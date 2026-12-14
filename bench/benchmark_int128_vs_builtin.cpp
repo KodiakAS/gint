@@ -420,6 +420,8 @@ REDUCE(ReduceThresholdCountU, uint64_t, 0, acc += (x.ua[i] < x.ub[0]));
 REDUCE(ReduceThresholdCountI, uint64_t, 0, acc += (x.ia[i] < x.ib[0]));
 REDUCE(ReduceMinU, typename B::U, x.ua[0], acc = x.ua[i] < acc ? x.ua[i] : acc);
 REDUCE(ReduceMinI, typename B::I, x.ia[0], acc = x.ia[i] < acc ? x.ia[i] : acc);
+REDUCE(ReduceMinUpdateU, typename B::U, x.ua[0], if (x.ua[i] < acc) acc = x.ua[i]);
+REDUCE(ReduceMinUpdateI, typename B::I, x.ia[0], if (x.ia[i] < acc) acc = x.ia[i]);
 ELEMENT(FixedPointScaleDiv, typename B::I, (x.ia[i] * x.i64[i]) / 1000000000);
 ELEMENT(MultiplyShiftMix, typename B::U, (x.ua[i] * x.ub[i]) >> 37);
 
@@ -842,6 +844,7 @@ void register_cases()
     BOTH(ReduceDot);
     BOTH(ReduceThresholdCount);
     BOTH(ReduceMin);
+    BOTH(ReduceMinUpdate);
     ADD(StdSortU, "StdSort256/U128");
     ADD(StdSortI, "StdSort256/I128");
     ADDP(FixedPointScaleDiv, "FixedPointScaleDiv/I128", FixedPoint);

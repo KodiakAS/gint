@@ -92,14 +92,14 @@ gint_perf_mul256:
     .section .text.unlikely
 gint_perf_mul256.cold:
 .Lcold:
-    callq mul_limbs4_u64
+    callq mul_cold
     jmp .Ldone
     .cfi_endproc
 """
         functions = CODEGEN.parse_assembly(assembly, target="x86_64-linux-gnu")
         function = functions["gint_perf_mul256"]
         self.assertEqual(function["mnemonics"], ["je", "ret", "callq", "jmp"])
-        self.assertEqual([call["instruction"] for call in function["calls"]], ["callq mul_limbs4_u64"])
+        self.assertEqual([call["instruction"] for call in function["calls"]], ["callq mul_cold"])
         self.assertEqual(function["back_edges"], [])
 
     def test_does_not_treat_backward_common_tail_branches_as_loops(self):
@@ -439,10 +439,13 @@ helper:
         self.assertEqual(results["gint_perf_div_u32"]["callee_instruction_counts"], {"helper": 1})
 
     def test_allows_only_one_x86_64_cold_multiplication_helper(self):
-        with open(os.path.join(ROOT, "tests", "perf", "codegen_contract.json")) as contract_file:
-            requirements = json.load(contract_file)["functions"]["gint_perf_mul256"]
+        helper = "mul_cold"
+        requirements = {
+            "max_instructions": {"aarch64": 10, "x86_64": 10},
+            "forbid_calls": True,
+            "allowed_cold_calls": {"x86_64": {helper: 1}},
+        }
         contract = {"functions": {"gint_perf_mul256": requirements}}
-        helper = "_ZN4gint21config_d0_g1_c0_a0_e16detail14mul_limbs4_u64EPmmm"
         cases = (
             ("x86_64", "", ["callq " + helper], True),
             ("x86_64", "callq " + helper, [], False),
@@ -584,6 +587,21 @@ LBB1_1:
         }
         _, violations = CODEGEN.evaluate_contract(functions, contract, "x86_64")
         self.assertEqual(len(violations), 1)
+
+    def test_instruction_match_budget_limits_number_and_width(self):
+        contract = {"functions": {"probe": {
+            "max_instructions": {"aarch64": 8},
+            "max_instruction_matches": {"aarch64": {r"^udiv\s": 1, r"^udiv\s+x": 0}},
+        }}}
+        for body, count in [
+            ("", 0),
+            ("udiv w1, w2, w3", 0),
+            ("udiv x1, x2, x3", 1),
+            ("udiv w1, w2, w3\n    udiv w4, w5, w6", 1),
+        ]:
+            functions = CODEGEN.parse_assembly("probe:\n    " + body + "\n    ret")
+            violations = CODEGEN.evaluate_contract(functions, contract, "aarch64")[1]
+            self.assertEqual(len(violations), count, body)
 
     def test_required_instruction_pattern_distinguishes_vector_operands(self):
         contract = {"functions": {"batch": {

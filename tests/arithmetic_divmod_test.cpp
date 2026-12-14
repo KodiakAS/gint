@@ -204,6 +204,21 @@ void check_signed_divmod_boundaries()
     expect_divmod(Int(123), min, Int(0), Int(123));
     expect_divmod(Int(0), Int(-7), Int(0), Int(0));
 
+    const Int maximum = std::numeric_limits<Int>::max();
+    for (unsigned k = 0; k < Bits - 1; ++k)
+    {
+        const Int power = Int(1) << k;
+        const Int q = -(Int(1) << (Bits - 1 - k));
+        expect_divmod(min, power, q, Int(0));
+        expect_divmod(min, -power, -q, Int(0));
+        expect_divmod(min + 1, power, q + 1, 1 - power);
+        expect_divmod(min + 1, -power, -q - 1, 1 - power);
+        expect_divmod(maximum, power, -q - 1, power - 1);
+        expect_divmod(maximum, -power, q + 1, power - 1);
+    }
+    expect_divmod(min + 1, min, Int(0), min + 1);
+    expect_divmod(maximum, min, Int(0), maximum);
+
     const Int divisor = (Int(1) << (Bits < 256 ? Bits - 4 : 192)) + Int(1);
     const Int dividend = divisor * Int(5) + Int(17);
     expect_divmod(dividend, divisor, Int(5), Int(17));
@@ -455,16 +470,98 @@ TEST(WideIntegerDivision, TwoLimbDivisorBoundaries128)
     }
 }
 
-TEST(WideIntegerDivision, UInt128EstimateAtHardwareDivisionLimit)
+TEST(WideIntegerDivision, UInt128QuotientEstimateBoundaries)
 {
     using gint::UInt128;
-    const u128 divisor = (u128(1) << 64) + 1;
-    const u128 high_word = u128(UINT64_MAX) << 64;
-    // Both odd low words reach normalized D = 2^63 and high64(n >> 1) = D - 1.
-    // Both estimates are UINT64_MAX. Low word 1 leaves the trial quotient
-    // unchanged, while low word UINT64_MAX increments it.
-    expect_native_128_divmod<UInt128>(high_word | 1, UInt128(divisor));
-    expect_native_128_divmod<UInt128>(high_word | UINT64_MAX, UInt128(divisor));
+    const u128 max = ~u128(0);
+    expect_native_128_divmod<UInt128>((u128(UINT64_MAX) << 64) | 1, UInt128((u128(1) << 64) + 1));
+    for (uint64_t h : {1ULL, 2ULL, 3ULL, 0xFFFFFFFFULL, 0x100000000ULL})
+    {
+        for (int offset : {-1, 0, 1})
+        {
+            volatile uint64_t low = h * h + offset;
+            const u128 d = (u128(h) << 64) | low;
+            const u128 multiple = max / d * d;
+            expect_native_128_divmod<UInt128>(d - 1, UInt128(d));
+            expect_native_128_divmod<UInt128>(multiple - 1, UInt128(d));
+            expect_native_128_divmod<UInt128>(multiple, UInt128(d));
+            expect_native_128_divmod<UInt128>(max, UInt128(d));
+        }
+    }
+}
+
+TEST(WideIntegerDivision, UInt128DivmodRetainsBothHalves)
+{
+    using gint::UInt128;
+    volatile uint64_t three = 3;
+    const auto result = gint::divmod(std::numeric_limits<UInt128>::max(), UInt128(three));
+    EXPECT_EQ(result.quotient, UInt128(~u128(0) / 3));
+    EXPECT_EQ(result.remainder, 0);
+
+    const u128 radix = u128(1) << 64;
+    expect_native_128_divmod<UInt128>(radix, UInt128(radix + radix / 2));
+    for (uint64_t h : {UINT64_C(1), UINT64_C(3), UINT64_C(0xffffffff)})
+    {
+        const u128 d = (u128(h) << 64) + h * h;
+        for (u128 value : {d - 1, d, ~u128(0)})
+        {
+            expect_native_128_divmod<UInt128>(value, UInt128(d));
+            expect_native_128_divmod<UInt128>(value, UInt128(d + 1));
+        }
+    }
+}
+
+TEST(WideIntegerDivision, SmallDivisorFoldRetainsCarry)
+{
+    // Public division by two uses a shift. Exercise the shared folding
+    // kernel directly so its arithmetic does not depend on that shortcut.
+    using Ops = gint::detail::division_ops<128, unsigned>;
+    const auto qr = Ops::div128_by_limb(~u128(0), 2);
+    EXPECT_EQ(gint::UInt128(qr.quotient), gint::UInt128(~u128(0) / 2));
+    EXPECT_EQ(uint64_t(qr.remainder), 1u);
+}
+
+template <typename Int, uint64_t D>
+void check_constant_division(const Int & x)
+{
+    const auto expected = gint::divmod(x, Int(D));
+    EXPECT_EQ(x / D, expected.quotient);
+    EXPECT_EQ(x % D, expected.remainder);
+}
+
+TEST(WideIntegerDivision, ConstantDivisorsPreserveHighCarries)
+{
+    using U = gint::UInt256;
+    using Wide = gint::integer<1024, unsigned>;
+    const U max = std::numeric_limits<U>::max();
+    const uint64_t d = UINT64_C(4294967291);
+    for (const U & x : {max, max - 1, U(d) << 192, (U(d - 1) << 192) + 1, U(UINT64_MAX), U(1) << 64})
+    {
+        check_constant_division<U, d>(x);
+        check_constant_division<U, UINT32_MAX>(x);
+        check_constant_division<U, UINT64_C(10000000000000000000)>(x);
+        check_constant_division<gint::Int256, UINT64_C(1000000000)>(gint::Int256(x));
+        check_constant_division<Wide, d>((Wide(x) << 768) | Wide(max));
+    }
+    check_constant_division<Wide, d>(std::numeric_limits<Wide>::max());
+}
+
+TEST(WideIntegerDivision, UInt128ReciprocalCorrectionBoundaries)
+{
+    using gint::UInt128;
+    constexpr u128 maximum = ~u128(0);
+    const UInt128 x(maximum);
+    // A power of two uses the shift path even at the top of the domain.
+    EXPECT_EQ((x - 1) / 2, x >> 1);
+    EXPECT_EQ(x % (UINT64_C(1) << 63), UINT64_MAX >> 1);
+
+    // The uncorrected remainder can need 65 bits above 2^63.
+    constexpr uint64_t small = (UINT64_C(1) << 63) - 1;
+    constexpr uint64_t large = UINT64_C(0xc000000000000001);
+    EXPECT_EQ(x / small, UInt128(maximum / small));
+    EXPECT_EQ(x % small, UInt128(maximum % small));
+    EXPECT_EQ(x / large, UInt128(maximum / large));
+    EXPECT_EQ(x % large, UInt128(maximum % large));
 }
 
 TEST(WideIntegerDivision, Int128DivModSignsAndMinimum)
@@ -485,6 +582,41 @@ TEST(WideIntegerDivision, Int128DivModSignsAndMinimum)
     EXPECT_EQ(minimum / minus_one, minimum);
     EXPECT_EQ(minimum % minus_one, Int128(0));
     EXPECT_EQ(result.quotient * minus_one + result.remainder, minimum);
+}
+
+TEST(WideIntegerDivision, MaxUInt128WithNarrowDivisors)
+{
+    const u128 maximum = ~u128(0);
+    for (unsigned i = 0; i <= 32; ++i)
+    {
+        const uint64_t power = UINT64_C(1) << i;
+        for (uint64_t d : {power - 1, power, power + 1})
+        {
+            if (d == 0)
+                continue;
+            expect_native_128_divmod<gint::UInt128>(maximum, d);
+            expect_native_128_divmod<gint::UInt128>(maximum, gint::UInt128(d));
+            if (d <= UINT32_MAX)
+                expect_native_128_divmod<gint::UInt128>(maximum, static_cast<uint32_t>(d));
+        }
+    }
+}
+
+TEST(WideIntegerDivision, WidePowersOfTwoAndNeighbors)
+{
+    using U = gint::UInt256;
+    const U maximum = ~U(0);
+    for (unsigned k = 0; k < U::bits; ++k)
+    {
+        const U d = U(1) << k;
+        expect_divmod(maximum, d, maximum >> k, d - 1);
+        if (k != 0)
+        {
+            const U other = d + (U(1) << (k % 64 == 0 ? 0 : k - 1));
+            expect_divmod(other - 1, other, U(0), other - 1);
+            expect_divmod(other, other, U(1), U(0));
+        }
+    }
 }
 
 TEST(WideIntegerDivision, Int128PowerOfTwoDivMod)
@@ -572,19 +704,18 @@ TEST(WideIntegerDivision, SmallDivisor64_NonPowerOfTwo)
         EXPECT_EQ(q * U256(D) + r, a);
     }
 
-    // n = 2 limbs (128-bit numerator)
+    // Two active limbs. Exercise leading quotient digits 0, 1 and 2.
     {
-        const uint64_t hi = 0x0123456789ABCDEFULL;
-        const uint64_t lo = 0x0FEDCBA987654321ULL;
-        U256 a = (U256(hi) << 64) | U256(lo);
-        U256 q = a / D;
-        U256 r = a % D;
-        unsigned __int128 A = (static_cast<unsigned __int128>(hi) << 64) | lo;
-        unsigned __int128 q_ref = A / D;
-        unsigned __int128 r_ref = A - q_ref * D;
-        EXPECT_EQ(q, U256(q_ref));
-        EXPECT_EQ(r, U256(static_cast<uint64_t>(r_ref)));
-        EXPECT_EQ(q * U256(D) + r, a);
+        const u128 original = (u128(0x0123456789ABCDEFULL) << 64) | 0x0FEDCBA987654321ULL;
+        expect_native_128_divmod<U256>(original, D);
+        volatile uint64_t runtime_divisor = (uint64_t(1) << 62) + 3;
+        const uint64_t d = runtime_divisor;
+        for (uint64_t high : {d - 1, d, 2 * d - 1, 2 * d})
+        {
+            const u128 value = (u128(high) << 64) | UINT64_MAX;
+            expect_native_128_divmod<U256>(value, d);
+            expect_native_128_divmod<gint::integer<512, unsigned>>(value, d);
+        }
     }
 
     // n = 3 limbs (192-bit numerator)
@@ -1155,11 +1286,21 @@ void expect_maximum_quotient_limbs(Divisor divisor)
     // + UINT64_MAX, giving the largest possible quotient limb.
     const Int dividend = (expected_remainder << (Int::bits - 64)) | expected_quotient;
     SCOPED_TRACE(::testing::Message() << "bits=" << Int::bits << ", divisor bits=" << sizeof(Divisor) * 8 << ", divisor=" << divisor);
-    EXPECT_EQ(dividend / divisor, expected_quotient);
-    EXPECT_EQ(dividend % divisor, expected_remainder);
-    const auto both = gint::divmod(dividend, Int(divisor));
-    EXPECT_EQ(both.quotient, expected_quotient);
-    EXPECT_EQ(both.remainder, expected_remainder);
+    const auto verify = [=](const Int & value, const Int & quotient)
+    {
+        EXPECT_EQ(value / divisor, quotient);
+        EXPECT_EQ(value % divisor, expected_remainder);
+        const auto both = gint::divmod(value, Int(divisor));
+        EXPECT_EQ(both.quotient, quotient);
+        EXPECT_EQ(both.remainder, expected_remainder);
+    };
+    verify(dividend, expected_quotient);
+
+    // With B = 2^64 the quotient is B^(limbs-1) + B-1. The leading
+    // digit divides exactly, followed by zero digits, then a full digit.
+    // This exercises the carry out of a delayed remainder correction.
+    const size_t top = Int::bits - 64;
+    verify((Int(divisor) << top) | (expected_remainder << 64) | UINT64_MAX, (Int(1) << top) | UINT64_MAX);
 }
 
 template <typename Int>
@@ -1176,20 +1317,65 @@ void expect_maximum_decimal_chunks()
 
 TEST(WideIntegerDivision, SingleLimbMaximumQuotientDigit)
 {
-    for (uint32_t divisor : {uint32_t(1), uint32_t(2), uint32_t(3), UINT32_MAX})
+    // 2^64 mod 274177 equals 274176. For 0xffffbd7f the initial
+    // low half of the reciprocal needs a one-unit correction.
+    for (uint32_t divisor : {uint32_t(1), uint32_t(2), uint32_t(3), uint32_t(274177), uint32_t(0xffffbd7f), UINT32_MAX})
     {
         expect_maximum_quotient_limbs<gint::UInt256>(divisor);
         expect_maximum_quotient_limbs<gint::integer<512, unsigned>>(divisor);
         expect_maximum_quotient_limbs<gint::integer<1024, unsigned>>(divisor);
     }
 
-    const uint64_t divisors[] = {0x100000000ULL, 0x100000001ULL, 10000000000000000000ULL, UINT64_MAX};
+    const uint64_t divisors[]
+        = {0x80000001ULL, 0xFFFFFFFBULL, 0x100000000ULL, 0x100000001ULL, 0x8000000000000123ULL, 10000000000000000000ULL, UINT64_MAX};
     for (uint64_t divisor : divisors)
     {
         expect_maximum_quotient_limbs<gint::UInt256>(divisor);
         expect_maximum_quotient_limbs<gint::integer<512, unsigned>>(divisor);
         expect_maximum_quotient_limbs<gint::integer<1024, unsigned>>(divisor);
     }
+}
+
+TEST(WideIntegerDivision, SignedLeadingLimbEstimate)
+{
+    using Int = gint::Int256;
+    const Int base = Int(1) << 192;
+    for (const Int & d : {base * 5, base * 5 + 1, base * 6 - 1, (base << 32) + 1})
+    {
+        for (int sign : {-1, 1})
+        {
+            const Int n = d * 3;
+            expect_divmod(n - 1, sign * d, Int(sign * 2), d - 1);
+            expect_divmod(n, sign * d, Int(sign * 3), Int(0));
+            expect_divmod(n + 1, sign * d, Int(sign * 3), Int(1));
+            expect_divmod(1 - n, sign * d, Int(-sign * 2), 1 - d);
+            expect_divmod(-n, sign * d, Int(-sign * 3), Int(0));
+            expect_divmod(-n - 1, sign * d, Int(-sign * 3), Int(-1));
+        }
+    }
+}
+
+TEST(WideIntegerDivision, SignedScalarQuotientAndRemainderAtLimbBoundary)
+{
+    using Int = gint::Int256;
+    const Int radix = Int(1) << 64;
+    const Int limit = Int(1) << 127;
+    expect_divmod(-limit, Int(-1), limit, Int(0));
+    expect_divmod(-limit, Int(1), -limit, Int(0));
+    expect_divmod(limit - 1, Int(-1), 1 - limit, Int(0));
+    EXPECT_EQ(INT64_MIN / Int(-1), radix >> 1);
+    EXPECT_EQ(INT64_MIN % Int(-1), Int(0));
+    EXPECT_EQ(UINT64_MAX / -radix, Int(0));
+    EXPECT_EQ(UINT64_MAX % -radix, radix - 1);
+    EXPECT_EQ(UINT64_MAX / (1 - radix), Int(-1));
+    EXPECT_EQ(UINT64_MAX % (1 - radix), Int(0));
+    const Int n = -(radix << 120) - 7;
+    EXPECT_EQ(n / -8, radix << 117);
+    EXPECT_EQ(n % -8, Int(-7));
+    EXPECT_EQ((n + 7) / -8, radix << 117);
+    EXPECT_EQ(n / INT64_MIN, Int(1) << 121);
+    EXPECT_EQ(n % INT64_MIN, Int(-7));
+    EXPECT_EQ(std::numeric_limits<Int>::min() / -1, std::numeric_limits<Int>::min());
 }
 
 TEST(WideIntegerDivision, WideSignedScalarRemainderKeepsDividendSign)
@@ -1329,40 +1515,37 @@ TEST(WideIntegerDivision, HighestBitZeroReturnsMinusOne)
     EXPECT_EQ(TestAccess<U256>::highest_bit(zero), -1);
 }
 
-TEST(WideIntegerDivision, UnsignedDivision_MinValueBranches)
+TEST(WideIntegerDivision, SignedMinimumAcrossDivisorWidths)
 {
-    using S256 = gint::integer<256, signed>;
-    const S256 min = std::numeric_limits<S256>::min();
-
-    EXPECT_TRUE(TestAccess<S256>::is_min_value(min));
-    EXPECT_FALSE(TestAccess<S256>::is_min_value(-(S256(1) << 200)));
-
-    // divisor_limbs == 1
-    S256 q_one = TestAccess<S256>::div_unsigned_path(min, S256(1), true);
-    EXPECT_EQ(q_one, min);
-
-    // power-of-two divisor
-    S256 pow_div = S256(1) << 120;
-    S256 q_pow = TestAccess<S256>::div_unsigned_path(min, pow_div, true);
-    EXPECT_EQ(q_pow, -(S256(1) << 135));
-
-    // rhs_is_min handling
-    S256 rhs_min = min;
-    S256 small = 123;
-    S256 q_rhs_min = TestAccess<S256>::div_unsigned_path(small, rhs_min, true);
-    EXPECT_EQ(q_rhs_min, S256(0));
-
-    // divisor_limbs == 2
-    S256 two_limb = (S256(1) << 96) + S256(7);
-    EXPECT_EQ(TestAccess<S256>::div_unsigned_path(min, two_limb, true), min / two_limb);
-
-    // divisor_limbs == 3
-    S256 three_limb = (S256(1) << 180) + (S256(1) << 100) + S256(9);
-    EXPECT_EQ(TestAccess<S256>::div_unsigned_path(min, three_limb, true), min / three_limb);
-
-    // generic div_large path (divisor_limbs == 4)
-    S256 four_limb = (S256(1) << 240) + (S256(1) << 128) + (S256(1) << 64) + S256(11);
-    EXPECT_EQ(TestAccess<S256>::div_unsigned_path(min, four_limb, true), min / four_limb);
+    using I = gint::Int256;
+    const I min = std::numeric_limits<I>::min();
+    const I one(1);
+    const I tail3 = (one << 100) + 9;
+    const I tail4 = (one << 128) + (one << 64) + 11;
+    const I d3 = (one << 180) + tail3;
+    const I d4 = (one << 240) + tail4;
+    const struct
+    {
+        I lhs, rhs, q, r;
+    } cases[] = {
+        {min, I(1), min, I(0)},
+        {min, I(-1), min, I(0)},
+        {min + 1, I(-1), std::numeric_limits<I>::max(), I(0)},
+        {min, one << 120, -(one << 135), I(0)},
+        {I(123), min, I(0), I(123)},
+        {min, (one << 96) + 7, (I(7) << 63) - (one << 159), -(I(49) << 63)},
+        {min, d3, one - (one << 75), (tail3 << 75) - d3},
+        {min, d4, one - (one << 15), (tail4 << 15) - d4},
+    };
+    for (const auto & c : cases)
+    {
+        SCOPED_TRACE(::testing::Message() << "lhs=" << c.lhs << ", rhs=" << c.rhs);
+        const auto qr = gint::divmod(c.lhs, c.rhs);
+        EXPECT_EQ(c.lhs / c.rhs, c.q);
+        EXPECT_EQ(c.lhs % c.rhs, c.r);
+        EXPECT_EQ(qr.quotient, c.q);
+        EXPECT_EQ(qr.remainder, c.r);
+    }
 }
 
 TEST(WideIntegerDivision, UnsignedDivision_MinValueSmallType)
@@ -1377,13 +1560,54 @@ TEST(WideIntegerDivision, UnsignedDivision_MinValueSmallType)
     EXPECT_EQ(result.remainder, S128(min_native % divisor_native));
 }
 
-TEST(WideIntegerDivision, IsMinValueRejectsNonZeroLowLimbs)
+TEST(WideIntegerDivision, NormalizedTrialDigitBoundaries)
 {
-    using S256 = gint::integer<256, signed>;
-    S256 candidate;
-    TestAccess<S256>::set_limb(candidate, 3, static_cast<uint64_t>(1ULL << 63));
-    TestAccess<S256>::set_limb(candidate, 0, 1);
-    EXPECT_FALSE(TestAccess<S256>::is_min_value(candidate));
+    using U = gint::UInt256;
+    const U base = U(1) << 64;
+
+    // The trial digit rounds to 2^64 before its first correction.
+    const U divisor = U(UINT64_MAX) * base + 1;
+    const U numerator = (U(UINT64_MAX) * base - 1) * base;
+    expect_divmod(numerator, divisor, base - 1, divisor - base * 2);
+
+    // The low product can also require an increment, with or without a prior decrement.
+    for (const uint64_t high : {UINT64_C(0x8000000000000002), UINT64_C(0x9000000000000005)})
+    {
+        const U d = U(high) * base + 1;
+        const U n = ((U(high) - 1) * base - 1) * base;
+        expect_divmod(n, d, base - 2, (U(high) * 2 - base - 2) * base + 2);
+    }
+}
+
+TEST(WideIntegerDivision, TwoLimbTrialDigitNeedsTwoCorrections)
+{
+    using U = gint::UInt256;
+    const U base = U(1) << 64;
+    const U d = (U(1) << 127) + base - 1;
+    const U n = (base - 2) * d;
+    // The top two limbs of n - 1 give base - 1, but one add-back still leaves -1.
+    expect_divmod(n - 1, d, base - 3, d - 1);
+    expect_divmod(n, d, base - 2, U(0));
+    expect_divmod(n + 1, d, base - 2, U(1));
+}
+
+TEST(WideIntegerDivision, TrialDigitMayExceedOneLimb)
+{
+    using U = gint::integer<512, unsigned>;
+    const U base = U(1) << 64;
+    for (unsigned n = 2; n <= 7; ++n)
+    {
+        SCOPED_TRACE(n);
+        // (d * base - 1) / d has quotient base - 1. The leading two
+        // dividend limbs alone suggest base + 1.
+        const U divisor = (U(1) << (64 * n - 1)) + (U(1) << (64 * (n - 1))) - 1;
+        const U lhs = (divisor << 64) - 1;
+        const auto qr = gint::divmod(lhs, divisor);
+        EXPECT_EQ(lhs / divisor, base - 1);
+        EXPECT_EQ(lhs % divisor, divisor - 1);
+        EXPECT_EQ(qr.quotient, base - 1);
+        EXPECT_EQ(qr.remainder, divisor - 1);
+    }
 }
 
 TEST(WideIntegerDivision, DivLarge2EarlyReturnForShortDividend)
@@ -1673,6 +1897,9 @@ TEST(WideIntegerDivision, PublicDivModEqualLengthAddback)
     using U1024 = gint::integer<1024, unsigned>;
     // In each 2*d - 1 case the leading limbs yield a trial quotient of 2.
     // The low limb forces subtraction to borrow, so the final quotient is 1.
+    const auto full256 = (gint::UInt256(1) << 253) + 1;
+    expect_divmod(full256 - 1, full256, gint::UInt256(0), full256 - 1);
+    expect_divmod(full256 * 2 - 1, full256, gint::UInt256(1), full256 - 1);
     const U512 partial = (U512(1) << 192) + U512(1);
     expect_divmod(U512(2) * partial - U512(1), partial, U512(1), partial - U512(1));
     expect_divmod(U1024(U512(2) * partial - U512(1)), U1024(partial), U1024(1), U1024(partial - U512(1)));
