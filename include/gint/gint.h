@@ -2214,7 +2214,8 @@ private:
 
     static constexpr bool equal_storage(const native_storage & lhs, const native_storage & rhs) noexcept
     {
-        return lhs.value_ == rhs.value_;
+        // Let AArch64 use CCMP without branching on the low word.
+        return GINT_ARCH_AARCH64 ? unsigned(lhs.limb(0) == rhs.limb(0)) & unsigned(lhs.limb(1) == rhs.limb(1)) : lhs.value_ == rhs.value_;
     }
 
     template <size_t B>
@@ -2242,8 +2243,9 @@ private:
     static constexpr GINT_FORCE_INLINE bool
     equal_storage(const detail::integer_storage<256> & lhs, const detail::integer_storage<256> & rhs) noexcept
     {
-        return __builtin_constant_p(lhs.words[3]) || __builtin_constant_p(rhs.words[3]) ? equal_storage<256>(lhs, rhs)
-                                                                                        : equal_groups(lhs.words, rhs.words);
+        // Bitwise OR avoids a short-circuit branch during GCC inlining.
+        return (__builtin_constant_p(lhs.words[3]) | __builtin_constant_p(rhs.words[3])) ? equal_storage<256>(lhs, rhs)
+                                                                                         : equal_groups(lhs.words, rhs.words);
     }
 #endif
 
