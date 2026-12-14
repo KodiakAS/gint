@@ -28,7 +28,79 @@ static_assert(gint::UInt128(0) - gint::UInt128(1) == gint::UInt128(-1), "UInt128
 static_assert(gint::Int128(-1) + gint::Int128(1) == gint::Int128(0), "Int128 wide carry must wrap in constant expressions");
 static_assert(gint::Int128(0) - gint::Int128(1) == gint::Int128(-1), "Int128 wide borrow must wrap in constant expressions");
 static_assert(gint::UInt256(0) - gint::UInt256(1) == gint::UInt256(-1), "UInt256 wide borrow must wrap in constant expressions");
+static_assert(gint::Int128(-2) + gint::Int256(1) < gint::Int128(0), "cross-width arithmetic and comparison should be constexpr");
 #endif
+
+namespace
+{
+template <typename L, typename R>
+auto can_add(int) -> decltype(L() + R(), std::true_type());
+template <typename, typename>
+std::false_type can_add(...);
+static_assert(!decltype(can_add<gint::Int128, gint::UInt256>(0))::value, "mixed signedness requires an explicit conversion");
+static_assert(!std::is_convertible<gint::Int128, gint::Int256>::value, "widening construction must stay explicit");
+
+template <typename Wide, typename L, typename R>
+void check_cross_width(const L & a, const R & b)
+{
+    SCOPED_TRACE(
+        ::testing::Message() << "lhs=" << L::bits << ", rhs=" << R::bits << ", signed=" << std::is_signed<typename L::signed_tag>::value);
+    const Wide x(a), y(b);
+    L value = a;
+#define CHECK_CROSS_OP(Op, Assign) \
+    static_assert(std::is_same<decltype(a Op b), Wide>::value, "binary result must use the wider type"); \
+    static_assert(std::is_same<decltype(value Assign b), L &>::value, "compound result must be a reference to the left operand"); \
+    EXPECT_EQ(a Op b, x Op y); \
+    value = a; \
+    EXPECT_EQ(&(value Assign b), &value); \
+    EXPECT_EQ(value, L(x Op y))
+
+    CHECK_CROSS_OP(+, +=);
+    CHECK_CROSS_OP(-, -=);
+    CHECK_CROSS_OP(*, *=);
+    CHECK_CROSS_OP(/, /=);
+    CHECK_CROSS_OP(%, %=);
+    CHECK_CROSS_OP(&, &=);
+    CHECK_CROSS_OP(|, |=);
+    CHECK_CROSS_OP(^, ^=);
+#undef CHECK_CROSS_OP
+
+    EXPECT_EQ(a == b, x == y);
+    EXPECT_EQ(a != b, x != y);
+    EXPECT_EQ(a < b, x < y);
+    EXPECT_EQ(a > b, x > y);
+    EXPECT_EQ(a <= b, x <= y);
+    EXPECT_EQ(a >= b, x >= y);
+}
+} // namespace
+
+TEST(WideIntegerArithmetic, CrossWidthOperators)
+{
+    using U64 = gint::integer<64, unsigned>;
+    using S512 = gint::integer<512, signed>;
+    using U1024 = gint::integer<1024, unsigned>;
+    const gint::Int256 high = gint::Int256(1) << 190;
+    check_cross_width<gint::Int256>(gint::Int128(-7), high);
+    check_cross_width<gint::Int256>(high + 5, gint::Int128(-7));
+    check_cross_width<S512>(S512(-1), gint::Int256(-1));
+    check_cross_width<U1024>(U64(-1), (U1024(1) << 1000) + 3);
+    check_cross_width<gint::UInt128>(gint::UInt128(1) << 100, U64(-1));
+}
+
+TEST(WideIntegerArithmetic, CrossWidthDivisionNarrowsOnlyOnAssignment)
+{
+    gint::Int128 n = std::numeric_limits<gint::Int128>::min();
+    EXPECT_EQ(n / gint::Int256(-1), gint::Int256(1) << 127);
+    n /= gint::Int256(-1);
+    EXPECT_EQ(n, std::numeric_limits<gint::Int128>::min());
+    const gint::Int256 divisor = (gint::Int256(1) << 128) + 1;
+    EXPECT_EQ(n % divisor, gint::Int256(n));
+    EXPECT_EQ(n / -divisor, 0);
+    EXPECT_EQ(n % -divisor, gint::Int256(n));
+    EXPECT_EQ(n / (gint::Int256(1) << 127), -1);
+    n /= divisor;
+    EXPECT_EQ(n, 0);
+}
 
 TEST(WideIntegerArithmetic, Int128WideCarryBorrowWrap)
 {

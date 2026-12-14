@@ -25,6 +25,12 @@ TEST(WideIntegerDivMod, WideDivmodZeroDivisor)
 {
     check_wide_divmod_zero<512>();
     check_wide_divmod_zero<1024>();
+    gint::Int128 n = -7;
+    EXPECT_THROW(n / gint::Int256(0), std::domain_error);
+    EXPECT_THROW(n % gint::Int256(0), std::domain_error);
+    EXPECT_THROW(n /= gint::Int256(0), std::domain_error);
+    EXPECT_THROW(n %= gint::Int256(0), std::domain_error);
+    EXPECT_EQ(n, gint::Int128(-7));
 }
 
 TEST(WideIntegerDivMod, ZeroDivisor)

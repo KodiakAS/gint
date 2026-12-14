@@ -396,6 +396,18 @@ inline void exercise_128_arithmetic(const uint8_t * data, size_t size)
     }
     verify_unsigned_division(uint128_from_reference(dividend), uint128_from_reference(divisor), dividend, divisor);
 
+    // A 64-bit dividend cannot overflow native signed 128-bit division, even for -1.
+    const int128_t n = static_cast<int64_t>(dividend.limbs[0]);
+    const uint128_t bits = (uint128_t(divisor.limbs[1]) << 64) | divisor.limbs[0];
+    const int128_t d = static_cast<int128_t>(bits);
+    const gint::integer<64, signed> small(n);
+    const gint::Int128 large(d);
+    require((small < large) == (n < d), "cross-width signed comparison differs from native");
+    require(small / large == gint::Int128(n / d), "cross-width signed quotient differs from native");
+    require(small % large == gint::Int128(n % d), "cross-width signed remainder differs from native");
+    const gint::integer<64, unsigned> factor(dividend.limbs[0]);
+    require(gint::UInt128(bits) * factor == gint::UInt128(bits * dividend.limbs[0]), "cross-width unsigned product differs from native");
+
     dividend.limbs[1] &= top_bit - 1;
     bool divisor_negative = (control & 0x20u) != 0;
     if (divisor.limbs[1] & top_bit)
