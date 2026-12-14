@@ -84,8 +84,22 @@ constexpr bool check_native_constexpr()
 static_assert(check_native_constexpr(), "C++14 cross-width assignment and native shift and bitwise operations");
 #endif
 
+template <typename Wide>
+inline bool check_bool_shift(bool bit)
+{
+    const Wide value = 6;
+    Wide left = value;
+    Wide right = value;
+    left <<= bit;
+    right >>= bit;
+    return left == (bit ? 12 : 6) && right == (bit ? 3 : 6) && (value << bit) == left && (value >> bit) == right;
+}
+
 inline bool check_header_contract()
 {
+    if (!check_bool_shift<gint::UInt128>(false) || !check_bool_shift<gint::UInt128>(true) || !check_bool_shift<gint::UInt256>(false)
+        || !check_bool_shift<gint::UInt256>(true))
+        return false;
     const gint::UInt128 value = 42;
     const unsigned __int128 native_lhs = (static_cast<unsigned __int128>(0x1234) << 64) | 0x5678;
     const gint::UInt128 lhs = native_lhs;

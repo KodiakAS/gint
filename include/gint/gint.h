@@ -1319,7 +1319,7 @@ private:
         const limb_type fill = Right ? right_shift_fill(src) : 0;
         if (GINT_UNLIKELY(shift_amount_reaches_width(n)))
         {
-            if (detail::is_signed<T>::value && n < 0)
+            if (detail::is_signed<T>::value && s128(n) < 0)
                 dst = src;
             else
                 fill_storage(dst, fill);
@@ -1535,7 +1535,7 @@ private:
     template <bool Right, typename T>
     static GINT_CONSTEXPR14 GINT_FORCE_INLINE u128 shift_native(u128 value, T n) noexcept
     {
-        const T count = detail::is_signed<T>::value && n < 0 ? T(0) : n;
+        const T count = detail::is_signed<T>::value && s128(n) < 0 ? T(0) : n;
         if (GINT_UNLIKELY(shift_amount_reaches_width(count)))
             return Right && is_signed ? u128(s128(value) >> 127) : 0;
         return !Right ? value << count : is_signed ? u128(s128(value) >> count) : value >> count;
