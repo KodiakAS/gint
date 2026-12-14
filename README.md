@@ -14,9 +14,12 @@ Co-maintained by me and **OpenAI Codex** — with a little inspiration from a hi
 - **Exact width**: 64-, 128-, 256-, 512-, and 1024-bit signed and unsigned types with two's-complement wraparound.
 - **High performance**: architecture-tuned arithmetic for GCC and Clang, backed by codegen contracts and benchmarks.
 - **Single-header drop-in**: copy [`include/gint/gint.h`](include/gint/gint.h) with no build step or link-time dependency.
-- **C++11 public API**: full functionality on C++11, with optional `fmt` formatting and `-fno-exceptions` support.
+- **C++11 public API** with optional `fmt` formatting and support for `-fno-exceptions`.
 
 ## Quick start
+
+Copy [`gint.h`](include/gint/gint.h) to `gint/gint.h` under a directory on your
+include path.
 
 ```cpp
 #include <gint/gint.h>
@@ -32,20 +35,16 @@ int main()
 }
 ```
 
-Copy [`include/gint/gint.h`](include/gint/gint.h) into your include path for
-the simplest integration—no generation step or link-time dependency required.
-
-For an installed CMake package:
+If you installed the CMake package, link your target to `gint::gint`.
 
 ```cmake
 find_package(gint 0.9 CONFIG REQUIRED)
 target_link_libraries(my_target PRIVATE gint::gint)
 ```
 
-Link `gint::checked` instead to turn division or modulo by zero into an error
-path. The single public header includes string and stream support out of the
-box; see the [integration guide](docs/INTEGRATION.md) for source-tree
-consumption, optional `fmt` support, and `-fno-exceptions` builds.
+By default, integer division by zero returns zero and the remainder is the dividend.
+Link `gint::checked` to throw `std::domain_error` in both cases, or to call
+`std::abort` when exceptions are disabled.
 
 ## Support and documentation
 
