@@ -1,4 +1,5 @@
 #include <cstdint>
+#include <type_traits>
 #include <gint/gint.h>
 #include <gtest/gtest.h>
 
@@ -168,33 +169,42 @@ TEST(WideIntegerComparison, UInt512)
     EXPECT_TRUE(a >= a);
 }
 
-TEST(WideIntegerComparison, LimbsEqualShortCircuitPaths)
+namespace
 {
-    using U256 = gint::integer<256, unsigned>;
-    U256 base = (U256(1) << 200) + (U256(1) << 100) + U256(5);
-    U256 a = base;
-    U256 b = base;
-    // All equal path
-    EXPECT_TRUE(a == b);
-
-    // Highest limb differs (short-circuit at top level)
-    U256 c = b + (U256(1) << 192);
-    EXPECT_FALSE(b == c);
-
-    // Highest limb equal, next limb differs
-    U256 d = b + (U256(1) << 128);
-    EXPECT_FALSE(b == d);
-}
-
-TEST(WideIntegerComparison, UInt1024EqualityRuntimePaths)
+template <typename Int>
+void check_each_limb_equality()
 {
-    using U1024 = gint::integer<1024, unsigned>;
-    U1024 value = U1024(0x0123456789abcdefULL);
-    for (size_t bit = 64; bit < U1024::bits; bit += 64)
-        value |= U1024(static_cast<uint64_t>(bit) * 0x9e3779b97f4a7c15ULL) << static_cast<int>(bit);
+    static_assert(Int(42) == Int(42) && Int(42) != Int(41), "temporary equality in C++11");
+    constexpr Int negative(-1);
+    static_assert(negative == Int(-1) && negative != Int(0), "negative bit pattern in C++11");
 
+    const Int value = ~Int(42);
+    const Int copy = value;
     EXPECT_TRUE(value == value);
-    EXPECT_FALSE(value == (value ^ (U1024(1) << 1023)));
-    EXPECT_FALSE(value == (value ^ (U1024(1) << 511)));
-    EXPECT_FALSE(value == (value ^ U1024(1)));
+    EXPECT_TRUE(value == copy);
+    EXPECT_FALSE(value != copy);
+    for (size_t bit = 0; bit < Int::bits; bit += 64)
+    {
+        SCOPED_TRACE(
+            ::testing::Message() << "bits=" << +Int::bits << ", signed=" << std::is_signed<typename Int::signed_tag>::value
+                                 << ", bit=" << bit);
+        EXPECT_FALSE(value == (value ^ (Int(1) << bit)));
+        EXPECT_TRUE((value ^ (Int(1) << (bit + 63))) != value);
+    }
+    EXPECT_FALSE(value == (value ^ (Int(1) | (Int(1) << (Int::bits - 1)))));
+}
+} // namespace
+
+TEST(WideIntegerComparison, SameTypeEqualityAllWidths)
+{
+    check_each_limb_equality<gint::integer<64, unsigned>>();
+    check_each_limb_equality<gint::integer<64, signed>>();
+    check_each_limb_equality<gint::UInt128>();
+    check_each_limb_equality<gint::Int128>();
+    check_each_limb_equality<gint::UInt256>();
+    check_each_limb_equality<gint::Int256>();
+    check_each_limb_equality<gint::integer<512, unsigned>>();
+    check_each_limb_equality<gint::integer<512, signed>>();
+    check_each_limb_equality<gint::integer<1024, unsigned>>();
+    check_each_limb_equality<gint::integer<1024, signed>>();
 }

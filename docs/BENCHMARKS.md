@@ -65,13 +65,17 @@ runs/local/build-bench/perf_compare_int256 --gint_full --benchmark_list_tests
 
 启用 `GINT_BUILD_BENCHMARKS` 后，支持 `__int128` 和 `-fwrapv` 的工具链还提供
 独立目标 `perf_compare_int128_builtin`。该目标用确定性输入逐项校验 gint 与原生
-`__int128` 的结果，可用 `--benchmark_list_tests` 发现 205 个 gint 场景及其原生
+`__int128` 的结果，可用 `--benchmark_list_tests` 发现 207 个 gint 场景及其原生
 对照。原生有符号算术通过 `-fwrapv` 保持回绕语义。按每项输出的 `CASE` 记录
 选择语义匹配的对照，用 `batch_items` 将批耗时换算为单项耗时。
 
 动态双 limb 除数中，`WideSweep` 循环覆盖 65–126 位非幂除数，`Large126` 的随机
-值则集中在 126 位附近。前者补足长商，后者保留短商分布。与旧结果比较时单列
-`WideSweep` 的 10 项，并同时报告原有 195 项。
+值则集中在 126 位附近。前者补足长商，后者保留短商分布。与旧结果比较时，分别报告原有
+195 项、`WideSweep` 的 10 项和下述 `ReduceMinUpdate` 的 2 项。
+
+`ReduceMin` 保留两个左值之间的条件表达式。`ReduceMinUpdate` 在发现更小的元素时
+才赋值。两种写法均在相同的有符号和无符号输入上运行，分别对照同写法的原生实现。
+比较库版本时使用同名场景，单独报告调用写法带来的差异。
 
 过滤器示例：
 
@@ -90,6 +94,13 @@ Base2/8/10/16 parser 组合。
 低 limb 精确值和满宽需舍入值。配对的 `DivMod/*` 用例共享确定性数据，分别使用
 `gint::divmod` 和 `/` 加 `%`，均消费商和余数。
 512 位和 1024 位还覆盖归一化的 5 limb 和 9 limb 长除数。
+
+`--gint_full` 的相等比较区分差异位置和输入分布。`Equal/MidDifferent` 只改变
+从低位起编号为 `Bits / 2` 的一位（最低位编号为 0）。`Equal/RandomDifferent`
+使用随机且不相等的数对。
+`Equal/Mixed50Random` 和 `Equal/Mixed50Sparse` 各打乱 32768 对输入，其中一半
+相等，另一半分别是随机不同或仅一位不同。比较提前返回与按位归并时应分别报告
+这些场景，避免只测总能在第一个字结束的输入。
 
 `Latency/*Chain` 将每次运算的结果传入下一次运算，左移链按批重置以保持非零输入。
 `Shift/*Const1` 和 `Shift/*Limb64` 衡量独立输入的固定位移。`CompareFloat/*`
@@ -154,12 +165,15 @@ bash scripts/check-codegen-contract.sh c++ runs/local/codegen-contract
 [`tests/perf/codegen_contract.json`](../tests/perf/codegen_contract.json)，探针源码是
 [`tests/perf/codegen_contract.cpp`](../tests/perf/codegen_contract.cpp)。本文不复制
 指令预算，避免门禁参数与说明漂移。
+`max_instruction_matches` 按架构对探针函数体内匹配正则表达式的指令计数。
+例如，128 位短商探针分别限制窄除法的次数和宽除法的使用。
 
 256/512/1024 位的三种标量加减入口各有赋值与按值返回探针，两类探针均限制
 调用和回边。审查汇编时另检查标量结果是否通过栈做整对象中转。
 
 contract 失败后应先检查生成汇编，并在同编译器上运行受影响用例的前后采样。
-只有确认新代码形态合理且没有不可接受退化后，才能调整预算。
+展开循环或消除调用可能增加静态指令数。确认实测收益并评估其他位宽和架构的
+代价后，可单独调整受影响探针的预算，保留对意外调用、回边和操作数宽度的检查。
 
 ## 自动化
 

@@ -283,48 +283,37 @@ struct formatter<gint::integer<Bits, Signed>>
     }
 
     template <typename LocaleRef>
-    static void apply_locale_grouping(std::string & digits, LocaleRef loc)
+    static char * apply_locale_grouping(char * first, char *& end, LocaleRef loc)
     {
 #    if !defined(FMT_USE_LOCALE) || FMT_USE_LOCALE
         const std::locale locale = loc.template get<std::locale>();
         const std::numpunct<char> & punct = std::use_facet<std::numpunct<char>>(locale);
         const std::string grouping = punct.grouping();
-        if (grouping.empty() || digits.size() < 2)
-            return;
+        if (grouping.empty() || end - first < 2)
+            return first;
 
         const char separator = punct.thousands_sep();
-        std::string grouped;
-        grouped.reserve(digits.size() + digits.size() / 3);
-
-        size_t end = digits.size();
-        size_t grouping_index = 0;
-        while (end > 0)
+        // Each separator consumes at least one digit. Keep the unread prefix
+        // intact by shifting the right edge by the maximum number of digits.
+        char * from = end;
+        end += Bits;
+        char * pos = end;
+        size_t i = 0;
+        for (;;)
         {
-            const int group_size = grouping[grouping_index];
-            if (group_size <= 0 || group_size == (std::numeric_limits<char>::max)())
-                break;
-            if (static_cast<size_t>(group_size) >= end)
-                break;
-
-            const size_t begin = end - group_size;
-            if (!grouped.empty())
-                grouped.insert(grouped.begin(), separator);
-            grouped.insert(0, digits, begin, group_size);
-            end = begin;
-            if (grouping_index + 1 < grouping.size())
-                ++grouping_index;
+            const int n = grouping[i];
+            if (n <= 0 || n == (std::numeric_limits<char>::max)() || n >= from - first)
+                return std::copy_backward(first, from, pos);
+            pos = std::copy_backward(from - n, from, pos);
+            from -= n;
+            *--pos = separator;
+            if (i + 1 < grouping.size())
+                ++i;
         }
-
-        if (end > 0)
-        {
-            if (!grouped.empty())
-                grouped.insert(grouped.begin(), separator);
-            grouped.insert(0, digits, 0, end);
-        }
-        digits.swap(grouped);
 #    else
-        (void)digits;
+        (void)end;
         (void)loc;
+        return first;
 #    endif
     }
 
@@ -393,63 +382,53 @@ struct formatter<gint::integer<Bits, Signed>>
                 return format_native(unsigned_value, resolved_width, ctx);
         }
 #    endif
-        std::string prefix;
-        std::string digits;
+        char buffer[2 * Bits + 3];
+        char * end = buffer + Bits + 3;
+        char * digits = end;
         if (presentation == 'c')
-        {
-            const Int magnitude = negative ? -value : value;
-            digits.assign(1, static_cast<char>(static_cast<unsigned char>(magnitude)));
-        }
-        else if (base == 10)
-        {
-            digits = gint::to_string(value);
-            if (!digits.empty() && digits[0] == '-')
-            {
-                prefix = "-";
-                digits.erase(digits.begin());
-            }
-        }
+            *--digits = static_cast<char>(static_cast<unsigned char>(negative ? -value : value));
         else
         {
-            const Int magnitude = negative ? -value : value;
-            digits = gint::detail::to_base_string(magnitude, base, uppercase);
-            if (negative)
-                prefix = "-";
+            if (base == 10)
+                digits = gint::detail::write_decimal(end, value) + negative;
+            else
+                digits = gint::detail::write_base(end, negative ? -value : value, base, uppercase);
+            if (use_localized_digits)
+                digits = apply_locale_grouping(digits, end, ctx.locale());
         }
 
-        if (use_localized_digits)
-            apply_locale_grouping(digits, ctx.locale());
-
-        if (presentation != 'c' && prefix.empty())
+        char * pos = digits;
+        if (presentation != 'c')
         {
-            if (sign == '+')
-                prefix = "+";
-            else if (sign == ' ')
-                prefix = " ";
+            if (alternate && (base == 16 || base == 2))
+            {
+                *--pos = presentation;
+                *--pos = '0';
+            }
+            else if (alternate && base == 8 && *digits != '0')
+                *--pos = '0';
+            if (negative || sign == '+' || sign == ' ')
+                *--pos = negative ? '-' : sign;
         }
 
-        if (presentation != 'c' && alternate && (digits != "0" || base == 16 || base == 2))
-        {
-            if (base == 16)
-                prefix += uppercase ? "0X" : "0x";
-            else if (base == 2)
-                prefix += uppercase ? "0B" : "0b";
-            else if (base == 8 && digits[0] != '0')
-                prefix += "0";
-        }
-
-        const size_t size = prefix.size() + digits.size();
-        const size_t padding = resolved_width > size ? resolved_width - size : 0;
+        const size_t size = static_cast<size_t>(end - pos);
+        if (resolved_width <= size)
+            return formatter<string_view>().format(string_view(pos, size), ctx);
+        const size_t padding = resolved_width - size;
         const char effective_align = (presentation == 'c' && !explicit_align && align == '>') ? '<' : align;
         const size_t left = effective_align == '<' ? 0 : effective_align == '^' ? padding / 2 : padding;
-        const bool pad_after_prefix = effective_align == '=' && !use_localized_digits;
-        auto out = ctx.out();
-        if (!pad_after_prefix)
-            out = write_fill(out, left);
-        out = std::copy(prefix.begin(), prefix.end(), out);
-        if (pad_after_prefix)
-            out = write_fill(out, left);
-        out = std::copy(digits.begin(), digits.end(), out);
+        char * const split = effective_align == '=' && !use_localized_digits ? digits : pos;
+        if (fill_size == 1 && left <= static_cast<size_t>(pos - buffer)
+            && padding - left <= static_cast<size_t>(buffer + sizeof(buffer) - end))
+        {
+            std::memmove(pos - left, pos, static_cast<size_t>(split - pos));
+            std::fill_n(split - left, left, fill[0]);
+            std::fill_n(end, padding - left, fill[0]);
+            return formatter<string_view>().format(string_view(pos - left, resolved_width), ctx);
+        }
+        auto out = std::copy(pos, split, ctx.out());
+        out = write_fill(out, left);
+        out = std::copy(split, end, out);
         return write_fill(out, padding - left);
     } // LCOV_EXCL_LINE
 };

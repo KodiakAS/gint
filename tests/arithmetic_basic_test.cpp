@@ -171,6 +171,15 @@ void check_scalar_add_sub()
     std::mt19937_64 rng(0xaddu + Bits);
     const uint64_t scalars[] = {0, 1, 2, uint64_t(1) << 63, ~uint64_t(0)};
     SCOPED_TRACE(::testing::Message() << "bits=" << Bits << ", signed=" << std::is_signed<Signed>::value);
+    // Taking the address without a cast must keep working for every width.
+    const auto add = &Int::operator+=;
+    const auto sub = &Int::operator-=;
+    Int self = -1;
+    (self.*add)(self);
+    EXPECT_EQ(self, Int(-2));
+    (self.*sub)(self);
+    EXPECT_EQ(self, Int(0));
+
     // Exercise each chain length and add random samples at 256 bits.
     const unsigned samples = Bits == 256 ? 48 : 2 + 2 * (Bits / 64);
     for (unsigned sample = 0; sample < samples; ++sample)
@@ -215,18 +224,16 @@ void check_scalar_add_sub()
             assigned = value;
             assigned = assigned - scalar;
             EXPECT_EQ(assigned, expected_difference);
-            if (sample == 1)
-            {
-                assigned = value;
-                assigned += scalar;
-                EXPECT_EQ(assigned, expected_sum);
-                assigned = value;
-                assigned -= scalar;
-                EXPECT_EQ(assigned, expected_difference);
-            }
+            assigned = value;
+            EXPECT_EQ(&(assigned += scalar), &assigned);
+            EXPECT_EQ(assigned, expected_sum);
+            assigned = value;
+            EXPECT_EQ(&(assigned -= scalar), &assigned);
+            EXPECT_EQ(assigned, expected_difference);
         }
     }
 }
+
 template <typename Int, typename Scalar>
 void check_scalar_overload(Scalar scalar)
 {
@@ -238,6 +245,12 @@ void check_scalar_overload(Scalar scalar)
     EXPECT_EQ(Int(lhs) + scalar, lhs + wide_scalar);
     EXPECT_EQ(scalar + Int(lhs), wide_scalar + lhs);
     EXPECT_EQ(Int(lhs) - scalar, lhs - wide_scalar);
+    Int assigned = lhs;
+    assigned += scalar;
+    EXPECT_EQ(assigned, lhs + wide_scalar);
+    assigned = lhs;
+    assigned -= scalar;
+    EXPECT_EQ(assigned, lhs - wide_scalar);
 }
 
 template <size_t Bits>
@@ -296,7 +309,12 @@ constexpr bool constexpr_u64_scalar_add_sub_works()
     const uint64_t one = 1;
     const U all = ~U(0);
     const uint64_t largest = ~uint64_t(0);
-    return U(0) + largest == U(largest) && U(largest) - largest == U(0) && U(7) + uint64_t(0) == U(7)
+    U assigned = all;
+    assigned += one;
+    if (assigned != U(0))
+        return false;
+    assigned -= one;
+    return assigned == all && U(0) + largest == U(largest) && U(largest) - largest == U(0) && U(7) + uint64_t(0) == U(7)
         && std::numeric_limits<I>::max() + one == std::numeric_limits<I>::min()
         && std::numeric_limits<I>::min() - one == std::numeric_limits<I>::max() && all + one == U(0) && one + all == U(0)
         && U(0) - one == all && I(-1) + one == I(0) && one + I(-1) == I(0) && I(0) - one == I(-1)

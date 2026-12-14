@@ -21,12 +21,6 @@
 #    define GINT_DETAIL_CLANG_FRONTEND 0
 #endif
 
-#if defined(__apple_build_version__)
-#    define GINT_DETAIL_APPLE_CLANG 1
-#else
-#    define GINT_DETAIL_APPLE_CLANG 0
-#endif
-
 #if __cplusplus >= 201402L
 #    define GINT_CONSTEXPR14 constexpr
 #else
@@ -131,6 +125,12 @@
 #define GINT_DETAIL_AARCH64_CLANG_CARRY_BUILTINS \
     (GINT_DETAIL_AARCH64_CLANG && GINT_DETAIL_HAS_BUILTIN(__builtin_addcll) && GINT_DETAIL_HAS_BUILTIN(__builtin_subcll))
 
+#if GINT_DETAIL_X86_64_GCC && !GINT_DETAIL_CLANG_FRONTEND && defined(__GCC_ASM_FLAG_OUTPUTS__)
+#    define GINT_DETAIL_X86_64_FLAG_OUTPUTS 1
+#else
+#    define GINT_DETAIL_X86_64_FLAG_OUTPUTS 0
+#endif
+
 // GCC only exposes the x86_64 carry/borrow intrinsics used below starting in
 // GCC 7. Older supported GCC releases use the scalar __int128 implementation.
 #if !GINT_DETAIL_CLANG_FRONTEND && __GNUC__ < 7
@@ -144,33 +144,17 @@
 #define GINT_LIKELY(x) __builtin_expect(!!(x), 1)
 #define GINT_FORCE_INLINE inline __attribute__((always_inline))
 
-#if GINT_DETAIL_CLANG_FRONTEND
-#    define GINT_CLANG_NOINLINE __attribute__((noinline))
-#else
-#    define GINT_CLANG_NOINLINE
-#endif
-
 #define GINT_NOINLINE __attribute__((noinline))
-#define GINT_COLD __attribute__((cold))
 #define GINT_HIDDEN_VISIBILITY __attribute__((visibility("hidden")))
 
 #define GINT_RESTRICT __restrict
 
-// Internal fast-path index and validation contract:
-// - Add/Sub: x86 carry/borrow intrinsics, AArch64 limb asm, and AArch64
-//   addcll/subcll builtins. Recheck Add/CarryChain64 and Sub/BorrowChain64.
-// - Mul: Mul4 small-operand, x86/GCC U64xU64, and wide single-limb paths.
-//   Recheck Mul/ plus Div/Mod neighbors that consume quotient products.
-// - Shift: AArch64/GCC unsigned wide shift and signed int128 right shift.
-//   Recheck Shift/LeftVariable with Add/Sub neighbors.
-// - Div/Mod: positive-limb, int128, two-limb divisor, quotient multiply,
-//   and large-direct remainder paths. Recheck Div/ and Mod/ together.
+// Avoid expanding multi-limb division and decimal parsing in GCC/x86-64
+// callers. Inlining elsewhere exposes fixed widths and constant divisors.
 #if GINT_DETAIL_X86_64_GCC
-#    define GINT_WIDE_SHIFT_INLINE inline GINT_NOINLINE GINT_COLD
-#    define GINT_WIDE_PARSE_INLINE inline GINT_NOINLINE
+#    define GINT_X86_GCC_OUTLINE inline GINT_NOINLINE
 #else
-#    define GINT_WIDE_SHIFT_INLINE GINT_FORCE_INLINE
-#    define GINT_WIDE_PARSE_INLINE GINT_FORCE_INLINE
+#    define GINT_X86_GCC_OUTLINE GINT_FORCE_INLINE
 #endif
 
 // Encode every user-selectable code-generation/semantic policy in the ABI.

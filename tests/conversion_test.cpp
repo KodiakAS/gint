@@ -491,7 +491,7 @@ template <typename Int>
 static void test_decimal_chunks()
 {
     const std::string digits = "987654321098765432109876543210987654321098765432109876543210987654321098765432109876543210";
-    const size_t lengths[] = {18, 19, 20, 37, 38, 39, 56, 57, 58, 76, 77, 80};
+    const size_t lengths[] = {7, 8, 9, 15, 16, 17, 18, 19, 20, 37, 38, 39, 56, 57, 58, 76, 77, 80};
     for (size_t length : lengths)
     {
         const std::string text = digits.substr(0, length);
@@ -559,6 +559,28 @@ TEST(WideIntegerConversion, FromStringDecimalChunkBoundsAndWrap)
     test_decimal_parser<1024>();
 }
 
+TEST(WideIntegerConversion, PackedDigitsValidateEveryByte)
+{
+    for (unsigned base : {2u, 8u, 10u, 16u})
+        for (size_t lane = 0; lane < 8; ++lane)
+            for (unsigned byte = 0; byte <= 255; ++byte)
+            {
+                SCOPED_TRACE(::testing::Message() << "base=" << base << ", lane=" << lane << ", byte=" << byte);
+                std::string text(base == 10 ? 38 : 32, '1');
+                const size_t pos = (base == 10 ? 19 : 16) + lane;
+                text[pos] = static_cast<char>(byte);
+                const unsigned folded = byte | 32u;
+                if ((byte >= '0' && byte <= '9' && byte - '0' < base) || (base == 16 && folded >= 'a' && folded <= 'f'))
+                {
+                    const auto parsed = gint::from_string<gint::UInt256>(text, base);
+                    text[pos] = static_cast<char>(folded);
+                    EXPECT_EQ(parsed, parse_string_digit_by_digit<gint::UInt256>(text, base));
+                }
+                else
+                    EXPECT_THROW(gint::from_string<gint::UInt256>(text, base), std::invalid_argument);
+            }
+}
+
 TEST(WideIntegerConversion, FromStringStringAndCStrPathsMatch)
 {
     using U1024 = gint::integer<1024, unsigned>;
@@ -588,6 +610,22 @@ TEST(WideIntegerConversion, FromStringStringAndCStrPathsMatch)
 
     const std::string negative = "-0x123456789abcdef0123456789abcdef";
     EXPECT_EQ(gint::from_string<gint::Int256>(negative), gint::from_string<gint::Int256>(negative.c_str()));
+}
+
+TEST(WideIntegerConversion, PowerOfTwoPartialGroups)
+{
+    using U = gint::UInt256;
+    for (unsigned base : {2u, 8u, 16u})
+    {
+        std::string text;
+        for (size_t i = 0; i < 33; ++i)
+        {
+            text += digit_character(static_cast<unsigned>((i * 5 + 1) % base));
+            const U expected = parse_string_digit_by_digit<U>(text, base);
+            EXPECT_EQ(gint::from_string<U>(text, base), expected);
+            EXPECT_EQ(gint::from_string<U>(text.c_str(), base), expected);
+        }
+    }
 }
 
 TEST(WideIntegerConversion, FromStringPowerOfTwoWrapAndValidation)
@@ -1130,6 +1168,46 @@ TEST(WideIntegerConversion, Int128RoundsTiesAndLimbSeamsInAllModes)
 {
     verify_int128_rounding<float>();
     verify_int128_rounding<double>();
+}
+
+TEST(WideIntegerConversion, SkippedLimbsMustExtendTheLowWord)
+{
+    FloatEnvironment env;
+    using Int = gint::Int256;
+    const Int boundary = Int(1) << 128;
+    const double power = std::ldexp(1.0, 128);
+    for (int mode : {FE_TONEAREST, FE_UPWARD, FE_DOWNWARD, FE_TOWARDZERO})
+    {
+        SCOPED_TRACE(mode);
+        ASSERT_EQ(std::fesetround(mode), 0);
+        const double below = std::nextafter(power, 0.0);
+        expect_float_bits(static_cast<double>(-boundary), -power);
+        expect_float_bits(static_cast<double>(-boundary + 1), mode == FE_TONEAREST || mode == FE_DOWNWARD ? -power : -below);
+        expect_float_bits(static_cast<double>(boundary - 1), mode == FE_TONEAREST || mode == FE_UPWARD ? power : below);
+    }
+}
+
+TEST(WideIntegerConversion, Int256DoubleStickyBitAcrossLimbs)
+{
+    FloatEnvironment env;
+    for (int mode : {FE_TONEAREST, FE_UPWARD, FE_DOWNWARD, FE_TOWARDZERO})
+    {
+        ASSERT_EQ(std::fesetround(mode), 0);
+        for (int exponent : {63, 64, 126, 190, 246, 247, 254})
+        {
+            using Int = gint::Int256;
+            const Int midpoint = (Int(1) << exponent) + (Int(1) << (exponent - std::numeric_limits<double>::digits));
+            const double lower = std::ldexp(1.0, exponent);
+            const double upper = std::nextafter(lower, std::numeric_limits<double>::infinity());
+            for (int offset : {-1, 0, 1})
+            {
+                const Int value = midpoint + offset;
+                const bool above = mode == FE_TONEAREST && offset > 0;
+                expect_float_bits(static_cast<double>(gint::UInt256(value)), mode == FE_UPWARD || above ? upper : lower);
+                expect_float_bits(static_cast<double>(-value), mode == FE_DOWNWARD || above ? -upper : -lower);
+            }
+        }
+    }
 }
 
 TEST(WideIntegerConversion, Int128ConstantInputsFollowRoundingModeChanges)

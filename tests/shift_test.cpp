@@ -91,18 +91,6 @@ Int reference_right_shift(const Int & input, std::size_t shift)
     return result;
 }
 
-template <typename Int>
-void expect_shift_matches_reference(const Int & value)
-{
-    const std::size_t shifts[] = {1, 31, 63, 64, 65, 73, 127, 191, 255, 319, 511, Int::bits - 1, Int::bits};
-    for (std::size_t i = 0; i < sizeof(shifts) / sizeof(shifts[0]); ++i)
-    {
-        const int shift = static_cast<int>(shifts[i]);
-        EXPECT_EQ(value << shift, reference_left_shift(value, shifts[i])) << "left shift " << shift;
-        EXPECT_EQ(value >> shift, reference_right_shift(value, shifts[i])) << "right shift " << shift;
-    }
-}
-
 template <typename Int, typename Count>
 void expect_shift_operators(const Int & value, Count shift, std::size_t effective_shift)
 {
@@ -117,6 +105,19 @@ void expect_shift_operators(const Int & value, Count shift, std::size_t effectiv
     assigned = value;
     assigned >>= shift;
     EXPECT_EQ(assigned, right);
+}
+
+template <typename Int>
+void expect_shift_matches_reference(const Int & value)
+{
+    const std::size_t shifts[] = {0, 1, 31, 63, 64, 65, 73, 127, 191, 255, 319, 511, 512, 513, Int::bits - 1, Int::bits, Int::bits + 1};
+    for (std::size_t distance : shifts)
+    {
+        SCOPED_TRACE(::testing::Message() << "bits=" << +Int::bits << ", value=" << gint::to_string(value));
+        expect_shift_operators(value, static_cast<int>(distance), distance);
+        volatile unsigned count = static_cast<unsigned>(distance);
+        expect_shift_operators(value, count, distance);
+    }
 }
 } // namespace
 
@@ -294,6 +295,18 @@ TEST(WideIntegerShift, LongShiftAmountMatchesReference)
     }
 }
 
+TEST(WideIntegerShift, ConvertedUnsignedCountsDoNotChangeSign)
+{
+    enum Count : unsigned
+    {
+        large = std::numeric_limits<unsigned>::max()
+    };
+    EXPECT_EQ(gint::UInt128(1) << large, 0);
+    EXPECT_EQ(gint::Int128(-8) >> large, -1);
+    EXPECT_EQ(gint::UInt256(1) << large, 0);
+    EXPECT_EQ(gint::Int256(-8) >> large, -1);
+}
+
 TEST(WideIntegerShift, NativeLargeUnsignedShiftAmountsDoNotNarrow)
 {
     using U128 = gint::integer<128, unsigned>;
@@ -400,6 +413,9 @@ TEST(WideIntegerShift, GenericWideSignedRightShiftMatchesReference)
     S512 value = patterned_value<S512>(0x4242424242424242ULL);
     TestAccess<S512>::set_limb(value, S512::limbs - 1, TestAccess<S512>::limb(value, S512::limbs - 1) | (uint64_t(1) << 63));
     expect_shift_matches_reference(value);
+    using S1024 = gint::integer<1024, signed>;
+    expect_shift_matches_reference(S1024(value));
+    expect_shift_matches_reference(~S1024(value));
 }
 
 TEST(WideIntegerShift, Int128ClampsCountsBeforeNarrowing)

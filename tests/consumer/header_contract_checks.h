@@ -4,7 +4,7 @@
 #include <cstdint>
 #include <type_traits>
 
-#if defined(GINT_DETAIL_CONFIG_NAMESPACE) || defined(GINT_FORCE_INLINE)
+#if defined(GINT_DETAIL_CONFIG_NAMESPACE) || defined(GINT_FORCE_INLINE) || defined(GINT_X86_GCC_OUTLINE)
 #    error "complete header leaked a private macro"
 #endif
 

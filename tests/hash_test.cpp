@@ -55,6 +55,54 @@ TEST(WideIntegerHash, EveryLimbContributes)
     check_hash_limbs<gint::integer<1024, signed>>();
 }
 
+TEST(WideIntegerHash, SparseLimbsAndPermutations)
+{
+    using Int = gint::integer<1024, unsigned>;
+    const std::hash<Int> hash;
+    std::unordered_set<size_t> values;
+    for (size_t limb = 0; limb < Int::limbs; ++limb)
+    {
+        const Int word = Int(UINT64_MAX) << (limb * 64);
+        values.insert(hash(word));
+        values.insert(hash(word ^ (Int(1) << (((limb + 1) % Int::limbs) * 64))));
+    }
+    EXPECT_GT(values.size(), Int::limbs * 3 / 2);
+}
+
+TEST(WideIntegerHash, AlignedAndRepeatedWords)
+{
+    using U = gint::UInt256;
+    const std::hash<U> hash;
+    std::unordered_set<size_t> repeated, aligned;
+    for (uint64_t i = 0; i < 1024; ++i)
+    {
+        const U pair = (U(i) << 64) | i;
+        repeated.insert(hash((pair << 128) | pair));
+        aligned.insert(hash(U(i) << 240) & 1023);
+    }
+    // Permit collisions and different hash functions while detecting collapsed bit ranges.
+    EXPECT_GT(repeated.size(), 768u);
+    EXPECT_GT(aligned.size(), 256u);
+}
+
+TEST(WideIntegerHash, HighWordStrideDistribution)
+{
+    // Distinct hashes can still land in very few buckets. Use a prime
+    // bucket count independently of the standard library's growth policy.
+    const std::hash<gint::UInt256> hash;
+    std::unordered_set<size_t> buckets;
+    for (uint64_t i = 0; i < 4096; ++i)
+        buckets.insert(hash(gint::UInt256(i) << 200) % 5087);
+    EXPECT_GT(buckets.size(), 2048u);
+
+    // Folding a product by addition can send every key here to bucket 0:
+    // 2^64 is 1 modulo 257, and (i << 16) ^ (i << 8) is a multiple of 257.
+    buckets.clear();
+    for (uint64_t i = 0; i < 200; ++i)
+        buckets.insert(hash(gint::UInt256(i) << 208) % 257);
+    EXPECT_GT(buckets.size(), 100u);
+}
+
 TEST(WideIntegerHash, EqualValuesHaveEqualHashes)
 {
     using U256 = gint::integer<256, unsigned>;
