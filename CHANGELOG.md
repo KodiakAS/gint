@@ -10,6 +10,7 @@
 - 增加项目版本、单头文件版本宏和可安装的 `gintConfigVersion.cmake`。
 - 增加 `gint::gint`、`gint::checked` 两个 header-only CMake targets。
 - 增加同时返回商、余数的 `gint::divmod`。
+- 支持同符号宽整数的跨位宽算术、按位运算、比较和复合赋值。按较宽类型计算，复合赋值在写回时才截断。
 
 ### 修复
 

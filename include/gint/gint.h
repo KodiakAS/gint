@@ -2802,6 +2802,64 @@ private:
     storage_type storage_;
 };
 
+namespace detail
+{
+// Extend just the narrower operand, leaving the wider one in place.
+template <size_t Bits, size_t OtherBits, typename S>
+using promoted_operand = typename std::conditional<(Bits < OtherBits), integer<OtherBits, S>, const integer<Bits, S> &>::type;
+
+// One limb above the dividend width suffices to prove |rhs| >= 2^L.
+// Zero and signed all-ones are inconclusive, so fall back to normal division.
+template <size_t L, size_t R, typename S>
+GINT_FORCE_INLINE bool oversized_divisor(const integer<R, S> & rhs) noexcept
+{
+    const uint64_t high = static_cast<uint64_t>(rhs >> L);
+    return high != 0 && (std::is_unsigned<S>::value || high != UINT64_MAX);
+}
+} // namespace detail
+
+// Only different widths with the same signedness participate. Narrow the result
+// on assignment, never the divisor (its low bits may all be zero).
+#define GINT_DETAIL_CROSS_OP(Op, Assign, Attributes, Nothrow, Expr) \
+    template <size_t L, size_t R, typename S, typename std::enable_if<L != R, int>::type = 0> \
+    Attributes integer<(L > R ? L : R), S> operator Op(const integer<L, S> & lhs, const integer<R, S> & rhs) noexcept(Nothrow) \
+    { \
+        using Wide = integer<(L > R ? L : R), S>; \
+        const Wide & x = detail::promoted_operand<L, R, S>(lhs); \
+        const Wide & y = detail::promoted_operand<R, L, S>(rhs); \
+        return Expr; \
+    } \
+    template <size_t L, size_t R, typename S, typename std::enable_if<L != R, int>::type = 0> \
+    Attributes integer<L, S> & operator Assign(integer<L, S> & lhs, const integer<R, S> & rhs) noexcept(Nothrow) \
+    { \
+        return lhs = lhs Op rhs; \
+    }
+
+GINT_DETAIL_CROSS_OP(+, +=, GINT_CONSTEXPR14 GINT_FORCE_INLINE, true, x + y)
+GINT_DETAIL_CROSS_OP(-, -=, GINT_CONSTEXPR14 GINT_FORCE_INLINE, true, x - y)
+GINT_DETAIL_CROSS_OP(*, *=, GINT_FORCE_INLINE, true, x * y)
+GINT_DETAIL_CROSS_OP(/, /=, GINT_HIDDEN_VISIBILITY GINT_FORCE_INLINE, false, L < R && detail::oversized_divisor<L>(rhs) ? Wide() : x / y)
+GINT_DETAIL_CROSS_OP(%, %=, GINT_HIDDEN_VISIBILITY GINT_FORCE_INLINE, false, L < R && detail::oversized_divisor<L>(rhs) ? x : x % y)
+GINT_DETAIL_CROSS_OP(&, &=, GINT_CONSTEXPR14, true, x & y)
+GINT_DETAIL_CROSS_OP(|, |=, GINT_CONSTEXPR14, true, x | y)
+GINT_DETAIL_CROSS_OP(^, ^=, GINT_CONSTEXPR14, true, x ^ y)
+#undef GINT_DETAIL_CROSS_OP
+
+#define GINT_DETAIL_CROSS_COMPARE(Op) \
+    template <size_t L, size_t R, typename S, typename std::enable_if<L != R, int>::type = 0> \
+    GINT_CONSTEXPR14 GINT_FORCE_INLINE bool operator Op(const integer<L, S> & lhs, const integer<R, S> & rhs) noexcept \
+    { \
+        return detail::promoted_operand<L, R, S>(lhs) Op detail::promoted_operand<R, L, S>(rhs); \
+    }
+
+GINT_DETAIL_CROSS_COMPARE(==)
+GINT_DETAIL_CROSS_COMPARE(!=)
+GINT_DETAIL_CROSS_COMPARE(<)
+GINT_DETAIL_CROSS_COMPARE(>)
+GINT_DETAIL_CROSS_COMPARE(<=)
+GINT_DETAIL_CROSS_COMPARE(>=)
+#undef GINT_DETAIL_CROSS_COMPARE
+
 } // namespace GINT_DETAIL_CONFIG_NAMESPACE
 } // namespace gint
 

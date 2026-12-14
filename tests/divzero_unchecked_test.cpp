@@ -31,6 +31,11 @@ TEST(WideIntegerDivModUnchecked, WideDivmodZeroDivisor)
 {
     check_wide_divmod_zero<512>();
     check_wide_divmod_zero<1024>();
+    gint::Int128 n = -7;
+    EXPECT_EQ(n / gint::Int256(0), gint::Int256(0));
+    EXPECT_EQ(n % gint::Int256(0), gint::Int256(-7));
+    EXPECT_EQ(n %= gint::Int256(0), gint::Int128(-7));
+    EXPECT_EQ(n /= gint::Int256(0), gint::Int128(0));
 }
 
 TEST(WideIntegerDivZero, SignedInt128DividendKeepsLowWordOnModuloByZero)
