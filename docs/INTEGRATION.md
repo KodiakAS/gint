@@ -5,9 +5,8 @@
 
 ## 公共头文件
 
-只复制 [`include/gint/gint.h`](../include/gint/gint.h) 即可获得完整接口：宽整数、
-字符串转换、stream 输出，以及按需启用的 `fmt` 适配。该方式不依赖 CMake、
-生成步骤或链接库。
+将 [`gint.h`](../include/gint/gint.h) 放在头文件搜索目录下的 `gint/` 子目录。
+宽整数、字符串转换和流输出只需这一个文件。启用 [`fmt` 适配](#cmake-targets-与配置)时还需提供 `fmt`。
 
 ```cpp
 #include <gint/gint.h>
@@ -30,7 +29,7 @@ benchmark 或安装规则。
 
 ### 安装后消费
 
-最低支持 CMake 3.13。安装 gint 到指定前缀：
+使用 CMake 3.13 或更高版本，在仓库根目录运行以下命令安装 gint。
 
 ```sh
 cmake -S . -B runs/local/install \
@@ -41,23 +40,25 @@ cmake -S . -B runs/local/install \
 cmake --build runs/local/install --target install
 ```
 
-在消费项目的 `CMakeLists.txt` 中引入 package：
+在使用 gint 的项目中，将以下内容加入 `CMakeLists.txt`。
 
 ```cmake
 find_package(gint 0.9 CONFIG REQUIRED)
 target_link_libraries(my_target PRIVATE gint::gint)
 ```
 
-配置消费项目时，通过 `CMAKE_PREFIX_PATH` 指向上述安装前缀：
+配置项目时，将 `CMAKE_PREFIX_PATH` 指向安装前缀。以下命令在仓库根目录构建并运行
+[示例项目](../tests/consumer/package)，验证刚才安装的 0.9 系列包。
 
 ```sh
-cmake -S <your-project> -B <build-dir> \
-  -DCMAKE_PREFIX_PATH="/path/to/gint/runs/local/prefix"
-cmake --build <build-dir>
+cmake -S tests/consumer/package -B runs/local/consumer \
+  -DCMAKE_PREFIX_PATH="$PWD/runs/local/prefix" -DGINT_FIND_VERSION=0.9
+cmake --build runs/local/consumer
+runs/local/consumer/gint_package_consumer
 ```
 
-如需在仓库内就地验证安装结果，可直接构建自带的[示例消费项目](../tests/consumer/package)（额外传入 `-DGINT_FIND_VERSION=0.9`）。
-package 的版本匹配规则见[支持策略](SUPPORT.md#0x-维护策略)，精确安装清单见
+上例使用单配置生成器。`GINT_FIND_VERSION` 是示例项目传给 `find_package` 的版本号。
+版本匹配规则见[支持策略](SUPPORT.md#0x-维护策略)，精确安装清单见
 [发布流程](RELEASING.md)。
 
 ## CMake targets 与配置

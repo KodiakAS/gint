@@ -128,14 +128,21 @@ make bench-full \
 --benchmark_out=<path-under-runs>
 ```
 
-该参数只折叠终端输出，JSON 仍保留逐次样本。需要复核异常值或完成次数时使用逐次记录。
+`--benchmark_display_aggregates_only=true` 只折叠终端输出，JSON 仍保留逐次样本。需要复核异常值或完成次数时使用逐次记录。
 
 怀疑频率、代码布局或虚拟化噪声时，应交错重复 baseline/result，并结合
 cycles、instructions 和汇编解释，不能只报告一次百分比。
 
 ### 单项回退与布局诊断
 
-用[比较脚本](../scripts/compare_benchmarks.py)读取两份原始 JSON 的逐次样本（每次对比固定同一 suite、位宽和环境）。两端 sidecar 需记录 `commit`、`suite`、`bits`（整数）、`host`、`cpu`、`virtualization`、`os`、`arch`、`compiler`、`flags`、`harness`、`filter` 和 `sampling`（`flags` 和 `sampling` 可为字符串、数组或对象）；除 `commit` 外其余字段须一致。
+[比较脚本](../scripts/compare_benchmarks.py)读取两份原始 JSON 的逐次样本。
+正式对比为每份结果附上环境文件（`*.meta.json`），除 `commit` 外的所有字段都要一致。
+
+| 字段 | 要求 |
+| --- | --- |
+| `commit`、`suite`、`host`、`cpu`、`virtualization`、`os`、`arch`、`compiler`、`harness`、`filter` | 非空字符串 |
+| `bits` | 正整数 |
+| `flags`、`sampling` | 非空字符串、数组或对象。`sampling` 的数组或对象也不能为空 |
 
 ```sh
 python3 -B scripts/compare_benchmarks.py \
@@ -144,12 +151,38 @@ python3 -B scripts/compare_benchmarks.py \
   --markdown runs/perf/diff.md --json runs/perf/diff.json --fail-on-regression
 ```
 
-- **指标与退出码**：默认按墙钟时间判定并同时报告 CPU 时间，可用 `--metric cpu_time` 切换；阈值与默认值见脚本 `--help`，覆盖参数随报告保存。短采可用报告模式（允许省略 sidecar 并标记环境未核实）；固定主机可显式启用门禁：退出 `0` 表示通过，`1` 表示存在已判定的单项回退，`2` 表示输入/覆盖/环境校验失败或仍有需复测候选。
-- **ABBA 复测判定**：即使几何均值改善，也须登记全部超线项。在固定主机上分别比较 A/B/B/A 中两对相邻样本，确认两对均超线且 CPU 时间同向。秩检验仅提示分布变化，全矩阵筛查可能产生误报，同进程重复也可能受布局与时间相关性影响；复测未确认项保留测得范围和不确定性。
-- **指令退化 vs 布局漂移**：检查最终链接二进制中的热点、内联调用者和循环，记录入口及分支目标地址模 32、`instructions/op` 和 `cycles/op`。
-  - 指令序列或 helper 变化时，做单改动 A/B 验证。
-  - 指令序列一致但地址变化时，在两端施加相同链接顺序/填充扰动，或分别试验工具链支持的 `-falign-functions=32` 与 `-falign-loops=32`（函数对齐影响入口与体积，循环对齐还会引入填充与取指差异）。默认 benchmark 和 `INTERFACE` flags 保持不变，仅在双边诊断中使用上述对齐选项并记录工具链支持与最终地址。参见 [GCC 对齐选项](https://gcc.gnu.org/onlinedocs/gcc/Optimize-Options.html)。
-- **归因记录**：耗时随布局漂移且动态工作量近似稳定时记为“布局敏感”，同时保留默认构建的实际代价；缺少计数器或复测矛盾时记为“未归因”。
+默认按墙钟时间判定，同时报告 CPU 时间。用 `--metric cpu_time` 切换主指标。
+阈值见脚本 `--help`，调整参数时随报告保存。短采可省略环境文件和
+`--fail-on-regression`，报告会标记环境未核实。
+
+启用 `--fail-on-regression` 后按退出码判断结果。
+
+| 退出码 | 含义 |
+| --- | --- |
+| `0` | 通过 |
+| `1` | 检测到单项回退 |
+| `2` | 输入、覆盖或环境校验失败，或仍有待复测项。此状态优先于 `1` |
+
+#### 复测单项回退
+
+即使几何均值改善，也要登记全部超线项。在同一主机上按 A/B/B/A
+采样，分别对比第一对 A/B 和第二对 B/A。两对都超线且 CPU 时间同向才确认回退。
+秩检验只能提示分布变化，全矩阵筛查可能误报，同进程重复也可能受布局和时间相关性影响。
+未确认项保留测得范围和不确定性。
+
+#### 定位原因
+
+检查最终链接二进制中的热点、内联调用者和循环。记录入口及分支目标
+地址对 32 取模的结果、`instructions/op` 和 `cycles/op`。
+
+- 指令序列或辅助函数发生变化时，单独对该改动做 A/B 验证。
+- 指令相同但地址变化时，对两端施加相同的链接顺序或填充扰动，也可分别试验
+  `-falign-functions=32` 和 `-falign-loops=32`。前者影响函数入口与体积，
+  后者还会改变循环填充和取指。记录工具链支持情况和最终地址。
+  [对齐选项](https://gcc.gnu.org/onlinedocs/gcc/Optimize-Options.html)仅用于双边诊断，
+  保持默认 benchmark 和 `INTERFACE` 编译选项不变。
+- 若耗时随布局变化而动态工作量近似稳定，记为“布局敏感”，保留默认构建的实际代价。
+  缺少计数器或复测矛盾时记为“未归因”。
 
 ## Codegen contract
 
