@@ -2214,8 +2214,14 @@ private:
 
     static constexpr bool equal_storage(const native_storage & lhs, const native_storage & rhs) noexcept
     {
+#if defined(__clang__) && GINT_CLANG_TUNED_PATHS && GINT_DETAIL_HAS_BUILTIN(__builtin_bit_cast) && __BYTE_ORDER__ == __ORDER_LITTLE_ENDIAN__
+        // Expose two scalar loads to Clang while keeping the native 128-bit layout.
+        using Words = limb_type[2];
+        return ((lhs.limb(0) ^ __builtin_bit_cast(Words, rhs.value_)[0]) | (lhs.limb(1) ^ __builtin_bit_cast(Words, rhs.value_)[1])) == 0;
+#else
         // Let AArch64 use CCMP without branching on the low word.
         return GINT_ARCH_AARCH64 ? unsigned(lhs.limb(0) == rhs.limb(0)) & unsigned(lhs.limb(1) == rhs.limb(1)) : lhs.value_ == rhs.value_;
+#endif
     }
 
     template <size_t B>

@@ -213,6 +213,17 @@
       "forbid_calls": true,
       "max_back_edges": 0
     },
+    "gint_perf_equal128_indexed": {
+      "max_instructions": {
+        "aarch64": 12,
+        "x86_64": 16
+      },
+      "forbidden_mnemonics": {
+        "aarch64": ["fmov"]
+      },
+      "forbid_calls": true,
+      "max_back_edges": 0
+    },
     "gint_perf_equal256": {
       "max_instructions": {
         "aarch64": 28,
