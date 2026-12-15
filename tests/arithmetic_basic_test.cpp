@@ -365,6 +365,22 @@ TEST(WideIntegerArithmetic, U64ScalarCarryBorrowAllWidths)
     check_scalar_add_sub<1024, unsigned>();
 }
 
+TEST(WideIntegerArithmetic, ScalarAcross512BitHalves)
+{
+    using Int = gint::integer<512, signed>;
+    const Int boundary = Int(1) << 256;
+    const Int step = Int(1) << 63;
+    const int64_t delta = std::numeric_limits<int64_t>::min();
+    EXPECT_EQ(boundary + uint64_t(0), boundary);
+    EXPECT_EQ(boundary - uint64_t(0), boundary);
+    EXPECT_EQ((boundary - step) + (uint64_t(1) << 63), boundary);
+    EXPECT_EQ(boundary - (uint64_t(1) << 63), boundary - step);
+    EXPECT_EQ(boundary + delta, boundary - step);
+    EXPECT_EQ(boundary - delta, boundary + step);
+    EXPECT_EQ((boundary - step) - delta, boundary);
+    EXPECT_EQ((boundary + step) + delta, boundary);
+}
+
 TEST(WideIntegerArithmetic, ScalarOverloadsAndSignedWrap)
 {
     check_scalar_overloads<64>();

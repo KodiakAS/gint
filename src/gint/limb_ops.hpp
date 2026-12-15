@@ -341,9 +341,31 @@ GINT_CONSTEXPR14 GINT_FORCE_INLINE void scalar_add_sub_loop(uint64_t * dst, cons
     }
 }
 
-template <size_t L, bool Subtract>
+template <size_t L, bool Subtract, bool Full512 = (L == 8)>
 GINT_FORCE_INLINE void scalar_add_sub_runtime(uint64_t * dst, const uint64_t * lhs, uint64_t rhs, uint64_t extend) noexcept
 {
+#if GINT_ENABLE_AARCH64_LIMB_ASM && GINT_DETAIL_AARCH64_CLANG_CARRY_BUILTINS && defined(__APPLE__)
+    if (Full512 && !extend)
+    {
+        if (__builtin_constant_p(rhs) && !rhs)
+        {
+            for (size_t i = 0; i < 8; ++i)
+                dst[i] = lhs[i];
+            return;
+        }
+        // SUBS sets carry on no borrow. Adding -1 plus that carry
+        // subtracts the incoming borrow from each remaining limb.
+        const uint64_t low = lhs[0];
+        dst[0] = Subtract ? low - rhs : low + rhs;
+        limb_carry_type carry = Subtract ? low >= rhs : dst[0] < rhs;
+        for (size_t i = 1; i < 8; ++i)
+            dst[i] = add_with_carry(lhs[i], Subtract ? ~uint64_t(0) : 0, carry);
+        // Keep the carry chain together when the high word is used. This
+        // avoids NZCV spills in chained sums while allowing low-only results.
+        __asm__("" : "+r"(dst[4]), "+r"(dst[5]), "+r"(dst[6]), "+r"(dst[7]));
+        return;
+    }
+#endif
 #if (GINT_ARCH_AARCH64 && GINT_ENABLE_AARCH64_LIMB_ASM) || GINT_DETAIL_X86_64_FLAG_OUTPUTS
     if (L >= 4)
     {
@@ -400,7 +422,8 @@ GINT_FORCE_INLINE void scalar_add_sub_runtime(uint64_t * dst, const uint64_t * l
             // propagates -1 or 0 and keeps its sign extension only for -1.
             rhs = extend + carry;
             extend &= rhs;
-            scalar_add_sub_runtime<(L > 4 ? L - 4 : 4), Subtract>(dst + 4, lhs + 4, rhs, extend);
+            // Keep a wider operation's suffix on the same four-limb path.
+            scalar_add_sub_runtime<(L > 4 ? L - 4 : 4), Subtract, false>(dst + 4, lhs + 4, rhs, extend);
         }
         return;
     }
