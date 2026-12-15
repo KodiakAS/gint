@@ -75,6 +75,31 @@ GINT_PERF_NOINLINE void gint_perf_sub_assign_u64_256(UInt256 * value, std::uint6
     *value -= rhs;
 }
 
+GINT_PERF_NOINLINE void gint_perf_add_assign_u64_512(UInt512 * value, std::uint64_t rhs)
+{
+    *value += rhs;
+}
+
+GINT_PERF_NOINLINE void gint_perf_sub_assign_u64_512(UInt512 * value, std::uint64_t rhs)
+{
+    *value -= rhs;
+}
+
+GINT_PERF_NOINLINE std::uint64_t gint_perf_add_u64_512_low(const UInt512 * lhs, std::uint64_t rhs)
+{
+    return static_cast<std::uint64_t>(*lhs + rhs);
+}
+
+GINT_PERF_NOINLINE std::uint64_t gint_perf_sub_u64_512_low(const UInt512 * lhs, std::uint64_t rhs)
+{
+    return static_cast<std::uint64_t>(*lhs - rhs);
+}
+
+GINT_PERF_NOINLINE void gint_perf_add_u64_512_accumulate(UInt512 * total, const UInt512 * lhs, std::uint64_t rhs)
+{
+    *total += *lhs + rhs;
+}
+
 GINT_PERF_NOINLINE void gint_perf_add_u64_512(UInt512 * out, const UInt512 * lhs, std::uint64_t rhs)
 {
     *out = *lhs + rhs;
