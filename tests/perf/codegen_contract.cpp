@@ -3,6 +3,7 @@
 #undef GINT_TEST_ACCESS
 
 #include <cstdint>
+#include <utility>
 
 #if defined(__GNUC__) || defined(__clang__)
 #    define GINT_PERF_NOINLINE __attribute__((noinline))
@@ -236,6 +237,13 @@ GINT_PERF_NOINLINE bool gint_perf_equal128(const UInt128 * lhs, const UInt128 * 
 GINT_PERF_NOINLINE bool gint_perf_not_equal128(const UInt128 * lhs, const UInt128 * rhs)
 {
     return *lhs != *rhs;
+}
+
+// Indexed pairs expose load combining that the two-pointer probe misses.
+GINT_PERF_NOINLINE bool gint_perf_equal128_indexed(const std::pair<UInt128, UInt128> * pairs, std::size_t index)
+{
+    const auto & pair = pairs[index & 255];
+    return pair.first == pair.second;
 }
 
 GINT_PERF_NOINLINE bool gint_perf_equal256(const UInt256 * lhs, const UInt256 * rhs)
