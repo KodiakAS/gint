@@ -1,6 +1,7 @@
 #include <cmath>
 #include <cstdint>
 #include <limits>
+#include <type_traits>
 #include <gint/gint.h>
 #include <gtest/gtest.h>
 
@@ -9,6 +10,18 @@ using TestAccess = gint::detail::integer_test_access<Int::bits, typename Int::si
 
 namespace
 {
+template <typename Int>
+auto can_compare_significand(int) -> decltype(Int::template compare_significand<double>(Int(), 0, uint64_t(0)), std::true_type());
+template <typename>
+std::false_type can_compare_significand(...);
+static_assert(!decltype(can_compare_significand<gint::UInt256>(0))::value, "compare_significand must stay private");
+
+template <typename Int>
+auto can_compare_with_float_abs(int) -> decltype(Int::compare_with_float_abs(Int(), 0.0), std::true_type());
+template <typename>
+std::false_type can_compare_with_float_abs(...);
+static_assert(!decltype(can_compare_with_float_abs<gint::UInt256>(0))::value, "compare_with_float_abs must stay private");
+
 template <typename Int, typename Float>
 void expect_float_order(const Int & lhs, Float rhs, int order)
 {

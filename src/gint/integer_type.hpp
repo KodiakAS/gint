@@ -1145,35 +1145,6 @@ public:
         return !(lhs == rhs);
     }
 
-    // Once the exponents match, compare the leading digits, then the integer tail.
-    template <typename Float, typename Word>
-    static int compare_significand(const integer & magnitude, int shift, Word significand) noexcept
-    {
-        // The magnitude of the signed minimum still has its sign bit set.
-        // Read the bits without sign-extending a 64-bit value into a wider significand.
-        const Word leading = shift > 0 ? Word(binary_float_significand<Float>(magnitude, shift))
-                                       : Word(binary_float_significand<Float>(magnitude, 0)) << -shift;
-        if (leading != significand)
-            return leading < significand ? -1 : 1;
-        return has_any_bit_below(magnitude, shift) ? 1 : 0;
-    }
-
-    template <typename Float>
-    static int compare_with_float_abs(const integer & lhs_abs, Float rhs_abs) noexcept
-    {
-        if (lhs_abs.is_zero())
-            return rhs_abs == Float(0) ? 0 : -1;
-        if (rhs_abs == Float(0))
-            return 1;
-        int exponent = 0;
-        const Float fraction = std::frexp(rhs_abs, &exponent);
-        const int high = lhs_abs.highest_bit();
-        if (high != exponent - 1)
-            return high < exponent - 1 ? -1 : 1;
-        const int digits = std::numeric_limits<Float>::digits;
-        return compare_significand<Float>(lhs_abs, exponent - digits, u128(std::ldexp(fraction, digits)));
-    }
-
     template <typename T, detail::enable_float<T> = 0>
     friend bool operator==(const integer & lhs, T rhs) noexcept
     {
@@ -1593,6 +1564,35 @@ private:
             return Reverse != (is_signed ? bool(storage.words[limbs - 1] >> 63) : neg);
         }
         return Reverse ? integer(scalar) < value : value < integer(scalar);
+    }
+
+    // Once the exponents match, compare the leading digits, then the integer tail.
+    template <typename Float, typename Word>
+    static int compare_significand(const integer & magnitude, int shift, Word significand) noexcept
+    {
+        // The magnitude of the signed minimum still has its sign bit set.
+        // Read the bits without sign-extending a 64-bit value into a wider significand.
+        const Word leading = shift > 0 ? Word(binary_float_significand<Float>(magnitude, shift))
+                                       : Word(binary_float_significand<Float>(magnitude, 0)) << -shift;
+        if (leading != significand)
+            return leading < significand ? -1 : 1;
+        return has_any_bit_below(magnitude, shift) ? 1 : 0;
+    }
+
+    template <typename Float>
+    static int compare_with_float_abs(const integer & lhs_abs, Float rhs_abs) noexcept
+    {
+        if (lhs_abs.is_zero())
+            return rhs_abs == Float(0) ? 0 : -1;
+        if (rhs_abs == Float(0))
+            return 1;
+        int exponent = 0;
+        const Float fraction = std::frexp(rhs_abs, &exponent);
+        const int high = lhs_abs.highest_bit();
+        if (high != exponent - 1)
+            return high < exponent - 1 ? -1 : 1;
+        const int digits = std::numeric_limits<Float>::digits;
+        return compare_significand<Float>(lhs_abs, exponent - digits, u128(std::ldexp(fraction, digits)));
     }
 
     enum class float_order
