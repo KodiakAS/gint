@@ -25,6 +25,11 @@ target_link_libraries(my_target PRIVATE gint::gint)
 
 ## 升级到 0.9.x
 
+### 浮点比较
+
+如果代码直接调用了 `integer::compare_significand` 或 `integer::compare_with_float_abs`，
+请改用宽整数与原始浮点值的比较运算符。这两个内部函数已改为私有。
+
 ### 运算符重载
 
 部分标量加减重载改用常量引用传递宽整数。启用 GCC 调优路径时，1024 位整数与
