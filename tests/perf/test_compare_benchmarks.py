@@ -200,6 +200,20 @@ class CompareBenchmarksTest(unittest.TestCase):
         self.assertAlmostEqual(report["benchmarks"][0]["baseline_cv_pct"], 5.0)
         self.assertEqual(report["benchmarks"][0]["p"], 0.1)
 
+    def test_minimum_repetitions_applies_even_without_a_slowdown(self):
+        baseline = document([constant(100)])
+        for value in (100, 80):
+            result = document([constant(value)])
+            for options, expected in (([], 0), (["--fail-on-regression"], 2)):
+                with self.subTest(value=value, options=options):
+                    code, report, text = self.run_comparison(
+                        baseline, result, ["--min-repetitions", "8"] + options,
+                    )
+                    self.assertEqual(code, expected)
+                    self.assertTrue(report["metadata"]["verified"])
+                    self.assertEqual(report["benchmarks"][0]["status"], "retest")
+                    self.assertIn("insufficient repetitions", text)
+
     def test_retest_conditions_take_precedence_over_regression(self):
         meta_min = dict(META, sampling={"min_time": "0.2s"})
         metadata = (meta_min, dict(meta_min, commit="result"))
@@ -215,7 +229,7 @@ class CompareBenchmarksTest(unittest.TestCase):
                 result = document([(NAME, values, values), constant(150, name=CONTROL, repetitions=10)])
                 code, report, text = self.run_comparison(baseline, result, params + ["--fail-on-regression"], metadata)
                 self.assertEqual(code, 2)
-                self.assertEqual(report["issues"], ["unresolved regression candidates require retest"])
+                self.assertEqual(report["issues"], ["one or more benchmarks require retest"])
                 self.assertEqual(report["summary"]["counts"]["regression"], 1)
                 self.assertEqual(report["benchmarks"][1]["status"], "retest")
                 self.assertIn(reason, report["benchmarks"][1]["reasons"])

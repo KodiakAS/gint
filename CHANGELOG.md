@@ -36,6 +36,7 @@
 
 #### 工具链、构建与测试
 
+- 修复性能比较脚本在采样不足且耗时未明显上升时仍通过 `--fail-on-regression` 检查的问题。
 - 修复 Linux x86-64 上 GCC 5.5/6.3 将宽整数转为内建整数时的 `-Wshift-count-overflow` 告警，以及 GCC 9 在 C++14/17 模式下包含 `<gint/gint.h>` 时的编译错误。
 - 修复将 `bool` 用于宽整数的构造、赋值、混合比较和取模时，GCC 在 `-Wall -Werror` 下报错的问题。
 - 修复 CMake 3.13 通过 pkg-config 发现 `fmt` 时无法创建测试或 benchmark 构建目录的问题。

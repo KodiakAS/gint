@@ -155,7 +155,8 @@ python3 -B scripts/compare_benchmarks.py \
 阈值见脚本 `--help`，调整参数时随报告保存。短采可省略环境文件和
 `--fail-on-regression`，报告会标记环境未核实。
 
-启用 `--fail-on-regression` 后按退出码判断结果。
+任一侧的采样次数少于 `--min-repetitions` 时，即使耗时持平或下降，该项也会标为
+`retest`。仅生成报告时仍可查看统计结果。启用 `--fail-on-regression` 后按退出码判断结果。
 
 | 退出码 | 含义 |
 | --- | --- |
@@ -213,6 +214,8 @@ contract 失败后应先检查生成汇编，并在同编译器上运行受影�
 [`Performance` workflow](../.github/workflows/performance.yml) 在 PR 上运行现代
 GCC/Clang/AppleClang codegen contract；定时和手工任务保存 gint-only、256/512-bit 三方
 comparison、128-bit 除模、512-bit 热点、1024-bit parser 与定向热点的原始及规范化 JSON。
+增删用例时，用对应的 `--gint_full --benchmark_list_tests` 和 workflow 中的过滤器核对
+各组用例数，同步更新 `--expected-median-count`。
 
 共享 runner 的绝对时间不阻断 PR。自动化样本用于发现趋势；真正的性能回归结论
 必须回到固定主机复测。GCC 4.8.5 lane 只验证 correctness/integration，不构建
