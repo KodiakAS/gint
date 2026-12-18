@@ -206,8 +206,8 @@ jobs:
             --input "wide_hotpaths=$RESULT_DIR/wide-hotpaths.json" \
             --expected-library-version v1.9.5 \
             --expected-repetitions 7 \
-            --expected-median-count gint=96 \
-            --expected-median-count comparison=93 \
+            --expected-median-count gint=130 \
+            --expected-median-count comparison=195 \
             --expected-median-count narrow_divmod=21 \
             --expected-median-count wide512_hotpaths=20 \
             --expected-median-count wide512_comparison=12 \

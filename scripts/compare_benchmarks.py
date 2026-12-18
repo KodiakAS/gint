@@ -215,7 +215,8 @@ def compare_case(name, baseline, result, args):
     cv_b = sample_cv(result[args.metric])
     p, method = mann_whitney(baseline[args.metric], result[args.metric])
     reasons = []
-    if min(n1, n2) < args.min_repetitions:
+    insufficient = min(n1, n2) < args.min_repetitions
+    if insufficient:
         reasons.append("insufficient repetitions")
     if cv_a is None or cv_b is None:
         reasons.append("sample CV unavailable")
@@ -228,7 +229,9 @@ def compare_case(name, baseline, result, args):
     ratio = primary["result_median_ns"] / primary["baseline_median_ns"]
     effect = args.regression_pct / 100
     status = "neutral"
-    if ratio > 1 + effect:
+    if insufficient:
+        status = "retest"
+    elif ratio > 1 + effect:
         status = "retest" if reasons else "regression"
     elif ratio < 1 - effect and not reasons:
         status = "improvement"
@@ -425,7 +428,7 @@ def build_report(args, baseline_context, baseline, result_context, result, metad
     for row in rows:
         counts[row["status"]] += 1
     if counts["retest"]:
-        issues.append("unresolved regression candidates require retest")
+        issues.append("one or more benchmarks require retest")
     exit_code = 0
     if args.fail_on_regression:
         if issues:
