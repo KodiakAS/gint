@@ -252,8 +252,8 @@ void check_scalar_add_sub()
     (self.*sub)(self);
     EXPECT_EQ(self, Int(0));
 
-    // Exercise each chain length and add random samples at 256 bits.
-    const unsigned samples = Bits == 256 ? 48 : 2 + 2 * (Bits / 64);
+    // Exercise each chain length and add random samples at 256 and 512 bits.
+    const unsigned samples = Bits == 256 || Bits == 512 ? 48 : 2 + 2 * (Bits / 64);
     for (unsigned sample = 0; sample < samples; ++sample)
     {
         std::array<uint64_t, Bits / 64> words = {{0}};
