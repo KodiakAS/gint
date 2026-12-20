@@ -178,8 +178,10 @@ void check_each_limb_equality()
     constexpr Int negative(-1);
     static_assert(negative == Int(-1) && negative != Int(0), "negative bit pattern in C++11");
 
-    const Int value = ~Int(42);
-    const Int copy = value;
+    // Read both high words at runtime so known extension words cannot bypass the grouped comparison.
+    volatile uint64_t high = 42;
+    const Int value = ~(Int(high) << (Int::bits - 64));
+    const Int copy = ~(Int(high) << (Int::bits - 64));
     EXPECT_TRUE(value == value);
     EXPECT_TRUE(value == copy);
     EXPECT_FALSE(value != copy);
@@ -188,8 +190,8 @@ void check_each_limb_equality()
         SCOPED_TRACE(
             ::testing::Message() << "bits=" << +Int::bits << ", signed=" << std::is_signed<typename Int::signed_tag>::value
                                  << ", bit=" << bit);
-        EXPECT_FALSE(value == (value ^ (Int(1) << bit)));
-        EXPECT_TRUE((value ^ (Int(1) << (bit + 63))) != value);
+        EXPECT_FALSE(value == (copy ^ (Int(1) << bit)));
+        EXPECT_TRUE((copy ^ (Int(1) << (bit + 63))) != value);
     }
     EXPECT_FALSE(value == (value ^ (Int(1) | (Int(1) << (Int::bits - 1)))));
 }
