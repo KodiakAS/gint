@@ -1,43 +1,67 @@
 # 集成指南
 
-本文只说明如何把 gint 接入项目。运算与边界语义见[技术规格](TECH_SPEC.md)，
-编译器和平台承诺见[支持策略](SUPPORT.md)。
+根据项目的依赖管理方式选择一种接入方法。三种方法都使用 `#include <gint/gint.h>`。
+支持的编译器和平台见[支持策略](SUPPORT.md#平台矩阵)。
+
+| 你的项目 | 接入方法 |
+| --- | --- |
+| 直接分发头文件 | [复制单头](#公共头文件)，无需 CMake 或链接 gint 库 |
+| 源码树里已有 gint | [用 CMake 加入子项目](#源码树消费) |
+| 多个项目共用同一份安装 | [安装后用 `find_package` 查找](#安装后消费) |
 
 ## 公共头文件
 
-将 [`gint.h`](../include/gint/gint.h) 放在头文件搜索目录下的 `gint/` 子目录。
-宽整数、字符串转换和流输出只需这一个文件。启用 [`fmt` 适配](#cmake-targets-与配置)时还需提供 `fmt`。
+将 [`gint.h`](../include/gint/gint.h) 放在头文件搜索目录的 `gint/` 子目录中。
+例如编译选项为 `-Ivendor/include` 时，文件路径应是 `vendor/include/gint/gint.h`。
+
+下面的程序将十六进制数转换为十进制，并同时求出商和余数。输出为 `65535 = 6553 * 10 + 5`。
 
 ```cpp
 #include <gint/gint.h>
+#include <iostream>
 
-using U256 = gint::integer<256, unsigned>;
-U256 value = (U256(1) << 128) + 42;
+int main()
+{
+    using gint::UInt256;
+    const auto value = gint::from_string<UInt256>("0xffff");
+    const auto qr = gint::divmod(value, UInt256(10));
+    std::cout << gint::to_string(value) << " = " << qr.quotient
+              << " * 10 + " << qr.remainder << '\n';
+}
 ```
+
+`divmod` 要求两个参数类型完全相同，所以这里把除数写成 `UInt256(10)`。
+如果只需要商或余数，直接写 `value / 10` 或 `value % 10` 即可。
+读取带前导零的十进制编号时，请[显式指定进制](TECH_SPEC.md#字符串转换)。
 
 ## CMake
 
+以下示例需要 CMake 3.13 或更高版本。将 `my_target` 换成项目中已经创建的目标名。
+
 ### 源码树消费
 
+假设 gint 源码位于项目的 `vendor/gint` 目录。
+
 ```cmake
-add_subdirectory(path/to/gint)
+add_subdirectory(vendor/gint)
 target_link_libraries(my_target PRIVATE gint::gint)
 ```
 
-`FetchContent` 获取源码后使用同一 target。作为子项目时，gint 默认不构建测试、
-benchmark 或安装规则。
+`FetchContent` 获取源码后使用同一目标。作为子项目时，gint 默认关闭测试、基准测试和安装规则。
 
 ### 安装后消费
 
-使用 CMake 3.13 或更高版本，在仓库根目录运行以下命令安装 gint。
+在 gint 仓库根目录执行以下命令。示例使用单配置生成器，将文件安装到仓库内的独立目录。
+切换平台或编译器时，请换一个 `root` 目录。
 
 ```sh
-cmake -S . -B runs/local/install \
+root="$PWD/runs/local/package"
+cmake -S . -B "$root/install" \
   -DGINT_BUILD_TESTS=OFF \
   -DGINT_BUILD_BENCHMARKS=OFF \
   -DGINT_INSTALL=ON \
-  -DCMAKE_INSTALL_PREFIX="$PWD/runs/local/prefix"
-cmake --build runs/local/install --target install
+  -DCMAKE_INSTALL_PREFIX="$root/prefix"
+cmake --build "$root/install" --target install
 ```
 
 在使用 gint 的项目中，将以下内容加入 `CMakeLists.txt`。
@@ -47,32 +71,43 @@ find_package(gint 0.9 CONFIG REQUIRED)
 target_link_libraries(my_target PRIVATE gint::gint)
 ```
 
-配置项目时，将 `CMAKE_PREFIX_PATH` 指向安装前缀。以下命令在仓库根目录构建并运行
-[示例项目](../tests/consumer/package)，验证刚才安装的 0.9 系列包。
+配置下游项目时，将 `CMAKE_PREFIX_PATH` 指向安装前缀。可以先在同一终端、同一目录中
+构建仓库的[示例项目](../tests/consumer/package)来检查安装。程序成功时退出码为零。
 
 ```sh
-cmake -S tests/consumer/package -B runs/local/consumer \
-  -DCMAKE_PREFIX_PATH="$PWD/runs/local/prefix" -DGINT_FIND_VERSION=0.9
-cmake --build runs/local/consumer
-runs/local/consumer/gint_package_consumer
+cmake -S tests/consumer/package -B "$root/consumer" \
+  -DCMAKE_PREFIX_PATH="$root/prefix" -DGINT_FIND_VERSION=0.9
+cmake --build "$root/consumer"
+"$root/consumer/gint_package_consumer"
 ```
 
-上例使用单配置生成器。`GINT_FIND_VERSION` 是示例项目传给 `find_package` 的版本号。
-版本匹配规则见[支持策略](SUPPORT.md#0x-维护策略)，精确安装清单见
-[发布流程](RELEASING.md)。
+`GINT_FIND_VERSION` 是示例项目传给 `find_package` 的版本号，自己的项目无需设置。
+版本匹配规则见[支持策略](SUPPORT.md#0x-维护策略)，安装清单见[发布流程](RELEASING.md#安装清单)。
 
 ## CMake targets 与配置
 
-| Target / 宏 | 用途 |
-| --- | --- |
-| `gint::gint` | 默认 header-only 接口 |
-| `gint::checked` | 传递 `GINT_ENABLE_DIVZERO_CHECKS`，除零或模零进入错误路径 |
-| `GINT_ENABLE_FMT` | 启用 `fmt::formatter`；消费者还需提供并链接 `fmt` |
+| 需要的行为 | CMake 用法 | 直接使用单头 |
+| --- | --- | --- |
+| 默认除零行为 | 链接 `gint::gint` | 不定义除零检查宏 |
+| 检查除零和模零 | 将 `gint::gint` 换成 `gint::checked` | 定义 `GINT_ENABLE_DIVZERO_CHECKS` |
+| 增加 `fmt` 格式化 | [配置 `fmt`](#启用-fmt)，可搭配以上任一目标 | 定义 `GINT_ENABLE_FMT` 并提供 `fmt` |
 
-直接使用宏时，应在首次包含相关 gint 头文件前定义。影响语义或代码生成的宏必须
-在一个 target 内保持一致；跨翻译单元混用配置不属于支持用法。
+**这两个宏只检查是否已定义。** 例如 `-DGINT_ENABLE_DIVZERO_CHECKS=0` 仍会开启检查。
+要关闭功能，请移除对应的宏定义。所有宏都应在首次包含 gint 前设置，同一目标的各个
+翻译单元必须使用一致的配置。
 
-启用 `fmt` 的典型配置：
+### 除零检查与无异常构建
+
+默认情况下，整数除以零得到零，模零得到原被除数。开启检查后，两者都会抛出
+`std::domain_error`。检查只针对零除数，算术溢出仍按固定位宽回绕。
+
+使用 `-fno-exceptions` 时，原本会抛出解析或定义域异常的路径改为调用 `std::abort`。
+详见[错误路径](TECH_SPEC.md#8-错误路径)。
+
+### 启用 `fmt`
+
+字符串转换和标准流输出都内置于单头。若要使用 `fmt::format`，在引入 gint 后添加以下配置。
+示例使用默认除零行为。
 
 ```cmake
 find_package(fmt CONFIG REQUIRED)
@@ -80,41 +115,5 @@ target_compile_definitions(my_target PRIVATE GINT_ENABLE_FMT)
 target_link_libraries(my_target PRIVATE gint::gint fmt::fmt)
 ```
 
-## 常用 API
-
-解析、输出与同时求商余数的示例：
-
-```cpp
-gint::UInt256 value = gint::from_string<gint::UInt256>("0xffff", 0);
-std::string decimal = gint::to_string(value);
-gint::UInt256 divisor = 10;
-gint::divmod_result<gint::UInt256> qr = gint::divmod(value, divisor);
-```
-
-完整运算符、转换、解析和错误语义由[技术规格](TECH_SPEC.md)定义。
-
-### 128 位最小值归约
-
-用 Clang 或 AppleClang 对非空的 `Int128` 或 `UInt128` 数组求最小值时，可以只在
-找到更小的元素时更新累积值。下面的函数处理有符号数组。
-
-```cpp
-gint::Int128 minimum(const gint::Int128 * values, std::size_t count)
-{
-    gint::Int128 result = values[0];
-    for (std::size_t i = 1; i < count; ++i)
-        if (values[i] < result)
-            result = values[i];
-    return result;
-}
-```
-
-`result = values[i] < result ? values[i] : result` 的两个分支都是左值。部分 Clang
-版本会先选择地址，再逐轮把 16 字节复制到栈上。上述写法可让累积值留在寄存器中。
-GCC 的结果随目标平台和符号类型变化，替换前可用[基准测试](BENCHMARKS.md)中的
-`ReduceMin` 与 `ReduceMinUpdate` 在目标环境比较。
-
-## 无异常构建
-
-可使用 `-fno-exceptions`；错误路径的行为见
-[技术规格](TECH_SPEC.md#8-错误路径)。
+例如，`fmt::format("{:x}", gint::Int128(-42))` 返回 `"-2a"`。
+对负数使用 `std::hex` 会得到固定位宽的补码，详见[输出格式对照](TECH_SPEC.md#负数的输出格式)。

@@ -1,7 +1,14 @@
 # 基准测试
 
-本文定义性能验证的方法、命令和结果解释。环境准备见
-[验证环境](VALIDATION_ENVIRONMENTS.md)，实现选择见[实现说明](INTERNALS.md)。
+第一次运行时先[准备性能测试环境](VALIDATION_ENVIRONMENTS.md#准备性能测试环境)。
+实现选择见[性能维护](INTERNALS.md#性能维护)。
+
+| 任务 | 步骤 |
+| --- | --- |
+| 找到某个操作对应的用例 | [列出用例并设置过滤器](#发现与运行目标) |
+| 修改热路径 | 修改前按[测量契约](#测量契约)采集基线，修改后用[相同参数采样](#结论采样)并检查 [codegen contract](#codegen-contract) |
+| 判断某项是否变慢 | [比较两份结果](#单项回退与布局诊断)，对可疑项[交错复测](#复测单项回退)并[定位原因](#定位原因) |
+| 准备发布 | [与固定版本对比](#三级覆盖和锚点)，[记录结果和取舍](#结果记录) |
 
 ## 三类证据
 
@@ -46,38 +53,61 @@ Comparison 的 bit-pattern 场景统一使用 unsigned 固定位宽类型，使�
 
 ## 发现与运行目标
 
-Makefile 默认使用 `BENCH_BITS=256`，可改为 `128/256/512/1024`：
+先列出用例，再按名称选取要运行的场景。以下命令会先构建对应的二进制。
+切换编译器前，按[环境指南](VALIDATION_ENVIRONMENTS.md#准备性能测试环境)设置独立的 `BENCH_BUILD_DIR`。
 
 ```sh
-make bench
-make bench-full
-make bench-compare
-make bench-compare-full
-make BENCH_BITS=512 bench-full
+make bench-full BENCH_ARGS='--benchmark_list_tests'
+make bench-compare-full BENCH_ARGS='--benchmark_list_tests'
+make bench-full BENCH_ARGS='--benchmark_filter=^Add/NoCarry/'
 ```
 
-不要依赖手写用例清单，先从当前二进制发现：
+`make bench` 只测 gint，`make bench-compare` 运行三方对比。目标名加 `-full` 时启用
+`--gint_full` 扩展用例。默认位宽是 256，可用 `BENCH_BITS=128`、`256`、`512` 或 `1024`
+切换，例如 `make BENCH_BITS=512 bench-full`。
 
-```sh
-runs/local/build-bench/perf_benchmark_int256 --benchmark_list_tests
-runs/local/build-bench/perf_compare_int256 --gint_full --benchmark_list_tests
-```
+### 与原生 128 位整数对比
 
 启用 `GINT_BUILD_BENCHMARKS` 后，支持 `__int128` 和 `-fwrapv` 的工具链还提供
 独立目标 `perf_compare_int128_builtin`。该目标用确定性输入逐项校验 gint 与原生
-`__int128` 的结果，可用 `--benchmark_list_tests` 发现 207 个 gint 场景及其原生
+`__int128` 的结果，可用 `--benchmark_list_tests` 列出 gint 场景及其原生
 对照。原生有符号算术通过 `-fwrapv` 保持回绕语义。按每项输出的 `CASE` 记录
 选择语义匹配的对照，用 `batch_items` 将批耗时换算为单项耗时。
 
 动态双 limb 除数中，`WideSweep` 循环覆盖 65–126 位非幂除数，`Large126` 的随机
-值则集中在 126 位附近。前者补足长商，后者保留短商分布。与旧结果比较时，分别报告原有
-195 项、`WideSweep` 的 10 项和下述 `ReduceMinUpdate` 的 2 项。
+值则集中在 126 位附近。前者补足长商，后者保留短商分布。与旧结果比较时，将共同用例、
+`WideSweep` 和下述 `ReduceMinUpdate` 分组报告。
 
 `ReduceMin` 保留两个左值之间的条件表达式。`ReduceMinUpdate` 在发现更小的元素时
 才赋值。两种写法均在相同的有符号和无符号输入上运行，分别对照同写法的原生实现。
 比较库版本时使用同名场景，单独报告调用写法带来的差异。
 
-过滤器示例：
+### 128 位最小值归约
+
+用 Clang 或 AppleClang 对非空的 `Int128` 或 `UInt128` 数组求最小值时，可以只在
+找到更小的元素时更新累积值。下面的函数处理有符号数组。
+
+```cpp
+#include <gint/gint.h>
+#include <cstddef>
+
+gint::Int128 minimum(const gint::Int128 * values, std::size_t count)
+{
+    gint::Int128 result = values[0];
+    for (std::size_t i = 1; i < count; ++i)
+        if (values[i] < result)
+            result = values[i];
+    return result;
+}
+```
+
+`result = values[i] < result ? values[i] : result` 的两个分支都是左值。部分 Clang
+版本会先选择地址，再逐轮把 16 字节复制到栈上。上述写法可让累积值留在寄存器中。
+GCC 的结果随目标平台和符号类型变化。替换前可在目标环境比较 `ReduceMin` 与 `ReduceMinUpdate`。
+
+### 过滤器与用例分布
+
+以下三个过滤器分别选择一类操作、两个指定场景和一组解析用例。
 
 ```text
 ^Add/
@@ -85,7 +115,7 @@ runs/local/build-bench/perf_compare_int256 --gint_full --benchmark_list_tests
 ^FromString(CStr)?/(Short)?Base(2|8|10|16)/gint$
 ```
 
-第一个适合运算级目标，第二个固定精确场景。第三个应分别用于 256-bit 和
+第三个过滤器需配合 `--gint_full`，分别用于 256-bit 和
 1024-bit benchmark binary，以覆盖 String/CStr、满位宽/短输入和
 Base2/8/10/16 parser 组合。
 
@@ -187,12 +217,13 @@ python3 -B scripts/compare_benchmarks.py \
 
 ## Codegen contract
 
-本地运行：
+在仓库根目录运行。以下命令优先使用已选择的 `CXX` 和 `BENCH_BUILD_DIR`。
 
 ```sh
-mkdir -p runs/local/tmp
-TMPDIR="$PWD/runs/local/tmp" python3 -B -m unittest discover -s tests/perf -p 'test_*.py'
-bash scripts/check-codegen-contract.sh c++ runs/local/codegen-contract
+output="${BENCH_BUILD_DIR:-runs/local/build-bench}/codegen"
+mkdir -p "$output/tmp"
+TMPDIR="$(cd "$output/tmp" && pwd)" python3 -B -m unittest discover -s tests/perf -p 'test_*.py'
+bash scripts/check-codegen-contract.sh "${CXX:-c++}" "$output"
 ```
 
 机器可读阈值的唯一来源是
