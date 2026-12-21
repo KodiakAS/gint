@@ -1,12 +1,19 @@
 # 升级指南
 
-本文只记录消费者在版本迁移时需要采取的动作。通用接入方法见
-[集成指南](INTEGRATION.md)，兼容策略见[支持策略](SUPPORT.md)，具体变化见
-[变更记录](../CHANGELOG.md)。
+升级前先看[变更记录](../CHANGELOG.md)，按[支持策略](SUPPORT.md)确认目标平台。
+更新后请重新编译所有使用 gint 的代码，包括静态库。
+
+| 当前用法 | 升级到 0.9.x 时要做什么 |
+| --- | --- |
+| 复制单头或使用 CMake 包 | [替换头文件](#直接分发头文件)或[更新版本请求](#升级-gint-的-cmake-package-版本) |
+| ARM64 上的结构体或 FFI 使用 128 位 gint | [检查布局、对齐和按值传参](#arm64-上的-128-位-abi) |
+| 索引或路由依赖 `std::hash` 的结果 | [重建数据或选用稳定的哈希函数](#哈希值) |
+| 直接调用浮点比较辅助函数 | [改用比较运算符](#浮点比较) |
+| 从未标版本的旧源码升级 | [核对 64 位 gint 和原生 128 位标量的混算](#从未版本化的旧-checkout-升级) |
 
 ## 升级 gint 的 CMake package 版本
 
-按[版本策略](SUPPORT.md#0x-维护策略)，升级 minor 时需要显式修改 package 请求：
+按[版本策略](SUPPORT.md#0x-维护策略)，跨次版本升级时要显式更新 `find_package` 中的版本号。以 0.9 系列为例。
 
 ```cmake
 find_package(gint 0.9 CONFIG REQUIRED)
@@ -52,6 +59,14 @@ target_link_libraries(my_target PRIVATE gint::gint)
 
 ### 从未版本化的旧 checkout 升级
 
-- **64 位与 128 位标量混算**：有符号 64 位 gint 与有符号 `__int128`，以及无符号 64 位 gint 与原生 128 位标量（含负值）混合比较或除模时，均保留双方完整数值而不再提前截断标量。若旧代码依赖先截断，可先显式构造 `gint::integer<64, signed>(scalar)` 或 `gint::integer<64, unsigned>(scalar)` 再运算。
-- **接入方式**：原有 `#include <gint/gint.h>` 和单头文件方式继续有效；CMake 消费者可使用版本化 package、`gint::gint` 与 `gint::checked`。
-- **工具链边界**：compiler frontend、平台和最低版本以当前[支持策略](SUPPORT.md)为准，旧工具链不应通过关闭 tuned path 绕过能力门禁。
+以下两种混合比较、除法和取模会保留双方完整数值。
+
+- 有符号 64 位 gint 与有符号 `__int128`。
+- 无符号 64 位 gint 与有符号或无符号原生 128 位整数，包括负值。
+
+若旧代码依赖提前截断，请先显式构造 `gint::integer<64, signed>(scalar)` 或
+`gint::integer<64, unsigned>(scalar)` 再运算。详见[混算规则](TECH_SPEC.md#与内建数值混算)。
+
+原有 `#include <gint/gint.h>` 仍然有效。使用 CMake 的项目可以选择
+[默认目标或开启除零检查](INTEGRATION.md#cmake-targets-与配置)。
+关闭调优路径不能替代[工具链要求](SUPPORT.md#基础要求)。

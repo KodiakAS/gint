@@ -8,48 +8,107 @@
 用 `runs/<scope>/` 隔离各任务的产物。依赖源码、构建及安装放在 `deps/`，
 编译器环境文件放在 `env/`。不同系统、架构或编译器各用独立构建目录，避免复用 CMake 缓存。
 
-## 初始化当前环境
+## 本地构建与测试
 
-在仓库根目录运行以下命令，为可用的 `g++` 和 `clang++` 分别构建固定版本的
-Release Google Benchmark，并生成环境文件。
-
-```sh
-scripts/bootstrap-validation-env.sh --scope linux-x86_64
-```
-
-[初始化脚本](../scripts/bootstrap-validation-env.sh)在 Ubuntu/Debian 上会安装系统依赖。
-已有依赖可传 `--skip-packages`。用 `--compiler` 指定编译器，可重复传入。
-切换到其他 benchmark 版本时，需用 `--benchmark-sha256` 提供归档校验值。
-
-性能测量使用 Release 构建，发行版的 `libbenchmark-dev` 仅用于冒烟测试。
-基准程序使用 C++17，公共 API 和基础正确性测试仍使用 C++11。
-
-## 使用 compiler env
-
-使用脚本输出的 `source` 命令选择工具链。以下示例假设编译器是 `/usr/bin/g++`。
+主测试需要 CMake、Python 3.5+ 和[兼容 C++11 的依赖](#c11-单元测试依赖)。
+以下示例使用 Bash 和单配置生成器。在仓库根目录选择编译器并设置本次构建的目录。
 
 ```sh
-source runs/linux-x86_64/env/usr_bin_gxx.env
-cmake -S . \
-  -B "runs/linux-x86_64/build-${GINT_COMPILER_ID}" \
-  -DGINT_BUILD_TESTS=ON \
-  -DGINT_BUILD_BENCHMARKS=OFF \
-  -DCMAKE_CXX_COMPILER="$CMAKE_CXX_COMPILER"
+export CXX=clang++
+build_root="runs/local/$(uname -s)-$(uname -m)-clang"
+export TEST_BUILD_DIR="$build_root/test"
+export INTERNAL_HEADERS_BUILD_DIR="$build_root/headers"
+export BENCH_BUILD_DIR="$build_root/bench"
+export TMPDIR="$PWD/$build_root/tmp"
+mkdir -p "$TMPDIR"
 ```
 
-环境文件也会将对应的 Google Benchmark 安装路径加入 `CMAKE_PREFIX_PATH`。
-运行目标和采样参数见[基准测试](BENCHMARKS.md)。
+切换编译器或版本时，同时修改 `CXX` 和 `build_root`，重新执行各项 `export`。
+CMake 会缓存首次配置的编译器。只改 `CXX` 容易沿用旧工具链。
+下文的本地命令沿用同一终端中的变量。
+
+依赖都在默认搜索路径中时，直接运行 `make test`。如需指定依赖路径或开启其他测试，
+先在下面的配置命令中追加选项，再运行 `make test`。
+
+```sh
+cmake -S . -B "$TEST_BUILD_DIR" -DGINT_BUILD_TESTS=ON -DGINT_BUILD_BENCHMARKS=OFF
+```
+
+### 单头生成器
+
+单独检查[生成器](../scripts/generate-amalgamation.py)的输入约束和已提交的分发头。
+
+```sh
+python3 -B -m unittest discover -s tests/perf -p 'test_generate_amalgamation.py'
+make amalgamate-check
+```
+
+`make test` 中的 `generator.compiler_equivalence_0/1` 分别验证两个条件分支。
+若只需复查已构建的用例，在测试目录中运行 `ctest -R '^generator\.' --output-on-failure`。
+
+### 数值边界验证
+
+先按[本地构建与测试](#本地构建与测试)设置 `CXX` 和 `build_root`。用独立目录运行 ASan 和 UBSan。
+以下命令只构建插桩目标，保留主测试的构建结果。
+
+```sh
+cmake -S . -B "$build_root/sanitizers" \
+  -DENABLE_SANITIZERS=ON -DGINT_BUILD_TESTS=ON \
+  -DGINT_BUILD_TESTS_RELEASE=OFF -DGINT_BUILD_BENCHMARKS=OFF
+cmake --build "$build_root/sanitizers" --target gint_sanitized_tests --parallel
+(cd "$build_root/sanitizers" && ctest -L '^gint_sanitized$' --output-on-failure)
+```
+
+确定性差分测试可独立运行。它使用[参考算法](../tests/differential/oracle.h)核对结果。
+
+```sh
+GINT_DIFFERENTIAL_BUILD_DIR="$build_root/differential" scripts/run-differential.sh
+```
+
+若改动路径能由 `exercise_input` 的算术、解析或浮点转换分支触达，再用带 libFuzzer
+运行库的 Clang 运行模糊测试。下例限时 30 秒，失败样本保存在 `$build_root/fuzz/artifacts/`。
+
+```sh
+GINT_FUZZ_BUILD_DIR="$build_root/fuzz" scripts/run-fuzz.sh 30
+```
+
+若 macOS 上的 Clang 缺少 libFuzzer，可换用含该运行库的 Clang 或
+[CI 使用的 Linux 环境](../.github/workflows/fuzz.yml)。差分测试可以单独运行。
 
 ## C++11 单元测试依赖
 
 - **严格标准校验**：Debug 和 Release 主测试会校验实际编译标准；若 GoogleTest 或 `fmt` 的传递依赖将目标提升到高于 C++11，编译会报错。
 - **GoogleTest 来源差异**：Ubuntu/Debian 上，bootstrap 默认安装发行版 `libgtest-dev`；常规 CI 的 C++11 测试则用所选编译器构建固定的 GoogleTest 1.12.1；legacy 镜像使用 1.10.0。
-- **本地指定版本**：可在上述 `cmake` 配置命令中添加 `-DGTest_DIR=<prefix>/lib/cmake/GTest`，指向已安装的兼容版本。
+- **本地指定版本**：可在[主测试配置](#本地构建与测试)中添加 `-DGTest_DIR=<prefix>/lib/cmake/GTest`，指向已安装的兼容版本。
 - **可选 C++17 用例**：启用 `GINT_BUILD_TESTS_CXX17` 后，可用 `ctest -R '^cxx17\.'` 单独运行。
   同一 CI 任务还用 C++14 和固定的 fmt 11.0.0 头文件独立构建并运行 formatter 测试，弃用警告视为错误。
 - **除零策略**：所有编译器都运行默认 unchecked 测试。Clang 和 AppleClang 另跑强制 GCC 路径的同组测试，GCC 默认已启用该路径。
-- **Sanitizer**：Clang 和 GCC 6.3 的独立任务只构建 `gint_sanitized_tests`，用
-  `ctest -L '^gint_sanitized$'` 运行插桩用例。未插桩的 consumer、package 与生成器检查由主测试执行。
+
+## 准备性能测试环境
+
+基准程序使用 C++17、`fmt` 和 Release 构建的 Google Benchmark，三方对比还需要 Boost 头文件。
+发行版的 `libbenchmark-dev` 仅用于冒烟测试。只运行主测试时可以跳过本节。
+
+[初始化脚本](../scripts/bootstrap-validation-env.sh)默认在 Ubuntu/Debian 上安装系统软件包。
+已有系统依赖时使用 `--skip-packages`。下例在 Linux x86_64 上为可用的 `g++` 和 `clang++`
+分别构建固定版本的 Google Benchmark。
+
+```sh
+scripts/bootstrap-validation-env.sh --scope linux-x86_64 --skip-packages
+```
+
+可多次传入 `--compiler` 指定编译器。切换 benchmark 版本时，需用 `--benchmark-sha256` 提供归档校验值。
+按脚本输出的 `source` 命令选择工具链。以下示例假设编译器是 `/usr/bin/g++`。
+
+```sh
+source runs/linux-x86_64/env/usr_bin_gxx.env
+build_root="runs/${GINT_VALIDATION_SCOPE}/${GINT_COMPILER_ID}"
+export BENCH_BUILD_DIR="$build_root/bench"
+```
+
+环境文件设置 `CXX`、`CMAKE_CXX_COMPILER`，并将对应的 Google Benchmark 安装路径加入
+`CMAKE_PREFIX_PATH`。接下来可[列出和运行用例](BENCHMARKS.md#发现与运行目标)。
+若也要运行主测试，用新的 `build_root` 重新设置测试和临时目录。
 
 ## consumer 子构建的配置边界
 
