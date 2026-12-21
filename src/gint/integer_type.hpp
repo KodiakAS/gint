@@ -1114,6 +1114,10 @@ public:
         return integer(lhs) % rhs;
     } // LCOV_EXCL_LINE
 
+    // Keep GCC from emitting a call for each wide comparison.
+#if !GINT_DETAIL_CLANG_FRONTEND
+    GINT_FORCE_INLINE
+#endif
     friend constexpr bool operator==(const integer & lhs, const integer & rhs) noexcept
     {
         return equal_storage(lhs.storage_, rhs.storage_);
@@ -1432,48 +1436,85 @@ private:
 
     static constexpr integer negate(const native_storage & storage) noexcept { return integer(-storage.value_); }
 
-    static constexpr bool equal_storage(const native_storage & lhs, const native_storage & rhs) noexcept
+#if GINT_DETAIL_AARCH64_GCC && GINT_ENABLE_AARCH64_LIMB_ASM && !GINT_DETAIL_CLANG_FRONTEND
+    static GINT_FORCE_INLINE bool equal_native(native_storage lhs, native_storage rhs) noexcept
+    {
+        // A register pair lets GCC load both words of each operand together.
+        __asm__("" : "+r"(lhs.value_), "+r"(rhs.value_));
+        return unsigned(lhs.limb(0) == rhs.limb(0)) & unsigned(lhs.limb(1) == rhs.limb(1));
+    }
+#endif
+
+    static constexpr GINT_FORCE_INLINE bool equal_storage(const native_storage & lhs, const native_storage & rhs) noexcept
     {
 #if defined(__clang__) && GINT_CLANG_TUNED_PATHS && GINT_DETAIL_HAS_BUILTIN(__builtin_bit_cast) && __BYTE_ORDER__ == __ORDER_LITTLE_ENDIAN__
         // Expose two scalar loads to Clang while keeping the native 128-bit layout.
         using Words = limb_type[2];
         return ((lhs.limb(0) ^ __builtin_bit_cast(Words, rhs.value_)[0]) | (lhs.limb(1) ^ __builtin_bit_cast(Words, rhs.value_)[1])) == 0;
+#elif GINT_DETAIL_AARCH64_GCC && GINT_ENABLE_AARCH64_LIMB_ASM && !GINT_DETAIL_CLANG_FRONTEND
+        return (__builtin_constant_p(lhs.value_) | __builtin_constant_p(rhs.value_)) ? lhs.value_ == rhs.value_ : equal_native(lhs, rhs);
 #else
         // Let AArch64 use CCMP without branching on the low word.
         return GINT_ARCH_AARCH64 ? unsigned(lhs.limb(0) == rhs.limb(0)) & unsigned(lhs.limb(1) == rhs.limb(1)) : lhs.value_ == rhs.value_;
 #endif
     }
 
+#if (GINT_ARCH_X86_64 && defined(__SSE2__)) || (GINT_ARCH_AARCH64 && defined(__ARM_NEON))
     template <size_t B>
+    static GINT_FORCE_INLINE bool equal_groups(const detail::integer_storage<B> & lhs, const detail::integer_storage<B> & rhs) noexcept
+    {
+        constexpr size_t n = B / 64;
+        if (B >= 512 && lhs.words[n - 1] != rhs.words[n - 1])
+            return false;
+#    if GINT_ARCH_X86_64
+        // Include both ends to keep all vector loads aligned.
+        constexpr size_t pairs = (n + 1) / 2;
+        __m128i a[pairs], b[pairs];
+        __builtin_memcpy(a, __builtin_assume_aligned(lhs.words, 16), sizeof(lhs.words));
+        __builtin_memcpy(b, __builtin_assume_aligned(rhs.words, 16), sizeof(rhs.words));
+        __m128i matches = _mm_cmpeq_epi32(a[0], b[0]);
+        for (size_t i = 1; i < pairs; ++i)
+            matches = _mm_and_si128(matches, _mm_cmpeq_epi32(a[i], b[i]));
+        return _mm_movemask_epi8(matches) == 0xffff;
+#    else
+        using lanes = limb_type __attribute__((vector_size(16)));
+        lanes diff = {};
+        for (size_t i = B >= 512 ? 1 : 0; i + 1 < n; i += 2)
+        {
+            lanes a, b;
+            __builtin_memcpy(&a, lhs.words + i, sizeof(a));
+            __builtin_memcpy(&b, rhs.words + i, sizeof(b));
+            diff |= a ^ b;
+        }
+        return (diff[0] | diff[1]) == 0;
+#    endif
+    }
+#endif
+
+    template <size_t B>
+    static constexpr GINT_FORCE_INLINE bool
+    equal_words(const detail::integer_storage<B> & lhs, const detail::integer_storage<B> & rhs) noexcept
+    {
+        using Interior = detail::limb_difference<B / 64 - 1, (B >= 512 ? 1 : 0)>;
+        return lhs.words[B / 64 - 1] == rhs.words[B / 64 - 1] && Interior::eval(lhs, rhs) == 0;
+    }
+
+    template <size_t B, bool Scalar = false>
     static constexpr GINT_FORCE_INLINE bool
     equal_storage(const detail::integer_storage<B> & lhs, const detail::integer_storage<B> & rhs) noexcept
     {
-        // Test the ends first for large values, reducing the interior without branches.
-        using Interior = detail::limb_difference<B / 64 - 1, (B >= 512 ? 1 : 0)>;
-        return (B < 512 || lhs.words[0] == rhs.words[0]) && lhs.words[B / 64 - 1] == rhs.words[B / 64 - 1] && Interior::eval(lhs, rhs) == 0;
-    }
-
-#if GINT_ARCH_X86_64 && defined(__SSE2__)
-    static GINT_FORCE_INLINE bool equal_groups(const limb_type * lhs, const limb_type * rhs) noexcept
-    {
-        // On x86 the words in integer_storage<256> start on a 16-byte boundary.
-        __m128i a[2], b[2];
-        __builtin_memcpy(a, __builtin_assume_aligned(lhs, 16), sizeof(a));
-        __builtin_memcpy(b, __builtin_assume_aligned(rhs, 16), sizeof(b));
-        const __m128i matches = _mm_and_si128(_mm_cmpeq_epi32(a[0], b[0]), _mm_cmpeq_epi32(a[1], b[1]));
-        return _mm_movemask_epi8(matches) == 0xffff;
-    }
-
-    // In mixed 256-bit comparisons neither end is a predictable early exit.
-    // Keep the scalar path for constant evaluation and known extension words.
-    static constexpr GINT_FORCE_INLINE bool
-    equal_storage(const detail::integer_storage<256> & lhs, const detail::integer_storage<256> & rhs) noexcept
-    {
-        // Bitwise OR avoids a short-circuit branch during GCC inlining.
-        return (__builtin_constant_p(lhs.words[3]) | __builtin_constant_p(rhs.words[3])) ? equal_storage<256>(lhs, rhs)
-                                                                                         : equal_groups(lhs.words, rhs.words);
-    }
+        // Leave the low word first so a mismatch can skip the high load.
+        return (B < 512 || lhs.words[0] == rhs.words[0])
+#if (GINT_ARCH_X86_64 && defined(__SSE2__)) || (GINT_ARCH_AARCH64 && defined(__ARM_NEON))
+            // AArch64 Clang already vectorizes the interior. Keep known extension words scalar.
+            && (!Scalar && (B == 256 || (B >= 512 && !GINT_DETAIL_AARCH64_CLANG))
+                        && !(__builtin_constant_p(lhs.words[B / 64 - 1]) | __builtin_constant_p(rhs.words[B / 64 - 1]))
+                    ? equal_groups(lhs, rhs)
+                    : equal_words(lhs, rhs));
+#else
+            && equal_words(lhs, rhs);
 #endif
+    }
 
     template <typename T>
     static constexpr bool equal_scalar(const native_storage & lhs, T rhs) noexcept
@@ -1486,7 +1527,7 @@ private:
     {
         return B == 64 && is_signed ? (!detail::is_unsigned<T>::value || s128(rhs) >= 0) && signed_limb_type(storage.words[0]) == s128(rhs)
             : B == 64 && sizeof(T) > sizeof(limb_type) ? u128(storage.words[0]) == u128(rhs)
-                                                       : equal_storage<B>(storage, integer(rhs).storage_);
+                                                       : equal_storage<B, true>(storage, integer(rhs).storage_);
     }
 
     static GINT_CONSTEXPR14 bool less_storage(const native_storage & lhs, const native_storage & rhs) noexcept

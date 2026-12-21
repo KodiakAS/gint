@@ -341,9 +341,31 @@ GINT_CONSTEXPR14 GINT_FORCE_INLINE void scalar_add_sub_loop(uint64_t * dst, cons
     }
 }
 
-template <size_t L, bool Subtract>
+template <size_t L, bool Subtract, bool Full512 = (L == 8)>
 GINT_FORCE_INLINE void scalar_add_sub_runtime(uint64_t * dst, const uint64_t * lhs, uint64_t rhs, uint64_t extend) noexcept
 {
+#if GINT_ENABLE_AARCH64_LIMB_ASM && GINT_DETAIL_AARCH64_CLANG_CARRY_BUILTINS
+    if (Full512 && !extend)
+    {
+        if (__builtin_constant_p(rhs) && !rhs)
+        {
+            for (size_t i = 0; i < 8; ++i)
+                dst[i] = lhs[i];
+            return;
+        }
+        // SUBS sets carry on no borrow. Adding -1 plus that carry
+        // subtracts the incoming borrow from each remaining limb.
+        const uint64_t low = lhs[0];
+        dst[0] = Subtract ? low - rhs : low + rhs;
+        limb_carry_type carry = Subtract ? low >= rhs : dst[0] < rhs;
+        for (size_t i = 1; i < 8; ++i)
+            dst[i] = add_with_carry(lhs[i], Subtract ? ~uint64_t(0) : 0, carry);
+        // Keep the carry chain together when the high word is used. This
+        // avoids NZCV spills in chained sums while allowing low-only results.
+        __asm__("" : "+r"(dst[4]), "+r"(dst[5]), "+r"(dst[6]), "+r"(dst[7]));
+        return;
+    }
+#endif
 #if (GINT_ARCH_AARCH64 && GINT_ENABLE_AARCH64_LIMB_ASM) || GINT_DETAIL_X86_64_FLAG_OUTPUTS
     if (L >= 4)
     {
@@ -372,6 +394,39 @@ GINT_FORCE_INLINE void scalar_add_sub_runtime(uint64_t * dst, const uint64_t * l
                     : "cc");
 
 #    else
+        if (Full512 && __builtin_constant_p(extend) && !extend)
+        {
+            // Materialize -CF in one instruction. Adding the carry to the high
+            // half is subtracting this sign-extended mask, and vice versa.
+            uint64_t mask;
+            if (!Subtract)
+            {
+                x0 = rhs;
+                __asm__("{addq %5, %0|add %0, %5}\n\t"
+                        "{adcq $0, %1|adc %1, 0}\n\t"
+                        "{adcq $0, %2|adc %2, 0}\n\t"
+                        "{adcq $0, %3|adc %3, 0}\n\t"
+                        "{sbbq %4, %4|sbb %4, %4}"
+                        : "+&r"(x0), "+&r"(x1), "+&r"(x2), "+r"(x3), "=r"(mask)
+                        : "rm"(lhs[0])
+                        : "cc");
+            }
+            else
+                __asm__("{subq %5, %0|sub %0, %5}\n\t"
+                        "{sbbq $0, %1|sbb %1, 0}\n\t"
+                        "{sbbq $0, %2|sbb %2, 0}\n\t"
+                        "{sbbq $0, %3|sbb %3, 0}\n\t"
+                        "{sbbq %4, %4|sbb %4, %4}"
+                        : "+&r"(x0), "+&r"(x1), "+&r"(x2), "+r"(x3), "=r"(mask)
+                        : "rm"(rhs)
+                        : "cc");
+            dst[0] = x0;
+            dst[1] = x1;
+            dst[2] = x2;
+            dst[3] = x3;
+            scalar_add_sub_runtime<4, !Subtract>(dst + 4, lhs + 4, mask, mask);
+            return;
+        }
         unsigned char carry;
         if (!Subtract)
             __asm__("{addq %[rhs], %0|add %0, %[rhs]}\n\t"
@@ -400,7 +455,8 @@ GINT_FORCE_INLINE void scalar_add_sub_runtime(uint64_t * dst, const uint64_t * l
             // propagates -1 or 0 and keeps its sign extension only for -1.
             rhs = extend + carry;
             extend &= rhs;
-            scalar_add_sub_runtime<(L > 4 ? L - 4 : 4), Subtract>(dst + 4, lhs + 4, rhs, extend);
+            // Keep a wider operation's suffix on the same four-limb path.
+            scalar_add_sub_runtime<(L > 4 ? L - 4 : 4), Subtract, false>(dst + 4, lhs + 4, rhs, extend);
         }
         return;
     }

@@ -970,13 +970,68 @@
       "forbid_calls": true,
       "max_back_edges": 0
     },
+    "gint_perf_add_assign_u64_512": {
+      "max_instructions": {
+        "aarch64": 20,
+        "x86_64": 34
+      },
+      "forbid_calls": true,
+      "max_back_edges": 0,
+      "max_instruction_matches": {
+        "aarch64": {"^(?:b\\.|b(?:eq|ne|cs|cc|lo|hs|hi|ls)\\s|[ct]bn?z\\s)": 0},
+        "x86_64": {"^j(?!mp)": 0}
+      }
+    },
+    "gint_perf_sub_assign_u64_512": {
+      "max_instructions": {
+        "aarch64": 20,
+        "x86_64": 34
+      },
+      "forbid_calls": true,
+      "max_back_edges": 0,
+      "max_instruction_matches": {
+        "aarch64": {"^(?:b\\.|b(?:eq|ne|cs|cc|lo|hs|hi|ls)\\s|[ct]bn?z\\s)": 0},
+        "x86_64": {"^j(?!mp)": 0}
+      }
+    },
+    "gint_perf_add_u64_512_low": {
+      "max_instructions": {
+        "aarch64": 10,
+        "x86_64": 14
+      },
+      "forbid_calls": true,
+      "max_back_edges": 0
+    },
+    "gint_perf_sub_u64_512_low": {
+      "max_instructions": {
+        "aarch64": 10,
+        "x86_64": 14
+      },
+      "forbid_calls": true,
+      "max_back_edges": 0
+    },
+    "gint_perf_add_u64_512_accumulate": {
+      "max_instructions": {
+        "aarch64": 44,
+        "x86_64": 52
+      },
+      "forbid_calls": true,
+      "max_back_edges": 0,
+      "forbidden_mnemonics": {
+        "aarch64": ["mrs", "msr"]
+      }
+    },
     "gint_perf_add_u64_512": {
       "max_instructions": {
         "aarch64": 26,
         "x86_64": 42
       },
       "forbid_calls": true,
-      "max_back_edges": 0
+      "max_back_edges": 0,
+      "max_instruction_matches": {
+        "aarch64": {"^(?:b\\.|b(?:eq|ne|cs|cc|lo|hs|hi|ls)\\s|[ct]bn?z\\s)": 0},
+        "x86_64": {"^j(?!mp)": 0}
+      }
     },
     "gint_perf_add_u64_512_value": {
       "max_instructions": {
@@ -1008,7 +1063,11 @@
         "x86_64": 42
       },
       "forbid_calls": true,
-      "max_back_edges": 0
+      "max_back_edges": 0,
+      "max_instruction_matches": {
+        "aarch64": {"^(?:b\\.|b(?:eq|ne|cs|cc|lo|hs|hi|ls)\\s|[ct]bn?z\\s)": 0},
+        "x86_64": {"^j(?!mp)": 0}
+      }
     },
     "gint_perf_sub_u64_512_value": {
       "max_instructions": {

@@ -252,8 +252,8 @@ void check_scalar_add_sub()
     (self.*sub)(self);
     EXPECT_EQ(self, Int(0));
 
-    // Exercise each chain length and add random samples at 256 bits.
-    const unsigned samples = Bits == 256 ? 48 : 2 + 2 * (Bits / 64);
+    // Exercise each chain length and add random samples at 256 and 512 bits.
+    const unsigned samples = Bits == 256 || Bits == 512 ? 48 : 2 + 2 * (Bits / 64);
     for (unsigned sample = 0; sample < samples; ++sample)
     {
         std::array<uint64_t, Bits / 64> words = {{0}};
@@ -363,6 +363,22 @@ TEST(WideIntegerArithmetic, U64ScalarCarryBorrowAllWidths)
     check_scalar_add_sub<512, unsigned>();
     check_scalar_add_sub<1024, signed>();
     check_scalar_add_sub<1024, unsigned>();
+}
+
+TEST(WideIntegerArithmetic, ScalarAcross512BitHalves)
+{
+    using Int = gint::integer<512, signed>;
+    const Int boundary = Int(1) << 256;
+    const Int step = Int(1) << 63;
+    const int64_t delta = std::numeric_limits<int64_t>::min();
+    EXPECT_EQ(boundary + uint64_t(0), boundary);
+    EXPECT_EQ(boundary - uint64_t(0), boundary);
+    EXPECT_EQ((boundary - step) + (uint64_t(1) << 63), boundary);
+    EXPECT_EQ(boundary - (uint64_t(1) << 63), boundary - step);
+    EXPECT_EQ(boundary + delta, boundary - step);
+    EXPECT_EQ(boundary - delta, boundary + step);
+    EXPECT_EQ((boundary - step) - delta, boundary);
+    EXPECT_EQ((boundary + step) + delta, boundary);
 }
 
 TEST(WideIntegerArithmetic, ScalarOverloadsAndSignedWrap)
